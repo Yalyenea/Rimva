@@ -1,11 +1,12 @@
 import AppKit
 import Combine
-import Carbon
+import CoreMedia
+import CoreVideo
 import RimvaCore
 import ScreenCaptureKit
 import SwiftUI
 
-/// A live region stays interactive while stable snapshots are stitched off the main thread.
+/// Capture intermediate frames too: waiting for a pause loses overlap during a fast scroll.
 @MainActor
 final class ScrollingCaptureSession {
     var onComplete: ((CGImage, Bool) -> Void)?
@@ -17,16 +18,19 @@ final class ScrollingCaptureSession {
     private let region: NSRect
     private let includesCursor: Bool
     private let progress = ScrollCaptureProgress()
-    private let buffer = ScrollCaptureBuffer()
+    private let keys = CaptureKeySession(signature: 0x52534345)
+    private var buffer: ScrollCaptureBuffer?
+    private var stream: SCStream?
+    private var streamStarting = false
+    private var streamStopTask: Task<Void, Error>?
     private var captureTask: Task<Void, Never>?
     private var finishTask: Task<Void, Never>?
-    private var filter: SCContentFilter?
-    private var configuration: SCStreamConfiguration?
+    private var recoveryTask: Task<Void, Never>?
+    private var motionTask: Task<Void, Never>?
+    private var mouseMonitors: [Any] = []
     private var border: NSPanel?
     private var toolbar: NSPanel?
     private var running = false
-    private var escapeKey: EventHotKeyRef?
-    private var escapeHandler: EventHandlerRef?
 
     init(screen: NSScreen, region: NSRect, includesCursor: Bool) {
         self.screen = screen
@@ -40,10 +44,12 @@ final class ScrollingCaptureSession {
         captureTask = Task { [weak self] in
             guard let self else { return }
             do {
-                try self.installEscapeKey()
-                // Remove the frozen selection panels before taking the first live frame.
-                try await Task.sleep(for: .milliseconds(160))
-                // Include hidden editor windows so Rimva remains discoverable before its floating controls exist.
+                try self.keys.start([53]) { [weak self] _ in self?.onCancel?() }
+                // Allow AppKit to remove the frozen selection before the first live frame.
+                try await Task.sleep(for: .milliseconds(120))
+                // Our panels must exist during enumeration even when the editor is closed,
+                // so the application exclusion always includes the complete preview.
+                self.showControls()
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
                 try Task.checkCancellation()
                 guard self.running,
@@ -52,7 +58,6 @@ final class ScrollingCaptureSession {
                     throw ScrollCaptureFailure.displayUnavailable
                 }
                 let ownApps = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
-                // Excluding the application also excludes panels created after the filter, including this toolbar.
                 let filter = SCContentFilter(display: display, excludingApplications: ownApps, exceptingWindows: [])
                 let config = SCStreamConfiguration()
                 config.sourceRect = CGRect(x: self.region.minX, y: self.screen.frame.height - self.region.maxY,
@@ -61,19 +66,39 @@ final class ScrollingCaptureSession {
                 config.height = max(1, Int((self.region.height * CGFloat(filter.pointPixelScale)).rounded()))
                 config.showsCursor = self.includesCursor
                 config.captureResolution = .best
-                self.filter = filter
-                self.configuration = config
-                let first = try await self.snapshot()
-                try Task.checkCancellation()
-                try await self.buffer.begin(first)
-                guard self.running else { return }
-                await self.updateDimensions()
-                self.showControls()
-                try await self.poll()
+                config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+                config.queueDepth = 5
+                config.pixelFormat = kCVPixelFormatType_32BGRA
+                // The direct pixel-buffer path must use the same color space as the stitched image.
+                config.colorSpaceName = CGColorSpace.sRGB
+                let buffer = ScrollCaptureBuffer(onUpdate: { [weak self] update in
+                    Task { @MainActor [weak self] in self?.apply(update) }
+                }, onError: { [weak self] error in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.running, !self.progress.busy else { return }
+                        self.stop()
+                        self.onError?(error)
+                    }
+                })
+                let stream = SCStream(filter: filter, configuration: config, delegate: buffer)
+                try stream.addStreamOutput(buffer, type: .screen, sampleHandlerQueue: buffer.queue)
+                self.buffer = buffer
+                self.stream = stream
+                self.observeScrolling()
+                self.streamStarting = true
+                do { try await stream.startCapture() }
+                catch { self.streamStarting = false; throw error }
+                self.streamStarting = false
+                // Cancellation can arrive while ScreenCaptureKit is starting up.
+                guard self.running else {
+                    try await self.stopStream()?.value
+                    return
+                }
             } catch is CancellationError {
-                // stop() or finish() owns the corresponding UI transition.
+                // A start completion can observe cancellation after stop() deferred its cleanup.
+                _ = self.stopStream()
             } catch {
-                guard self.running else { return }
+                guard self.running else { _ = self.stopStream(); return }
                 self.stop()
                 self.onError?(error)
             }
@@ -82,13 +107,21 @@ final class ScrollingCaptureSession {
 
     func stop() {
         running = false
-        if let escapeKey { UnregisterEventHotKey(escapeKey) }
-        if let escapeHandler { RemoveEventHandler(escapeHandler) }
-        escapeKey = nil; escapeHandler = nil
+        keys.stop()
         captureTask?.cancel()
         finishTask?.cancel()
+        recoveryTask?.cancel()
+        motionTask?.cancel()
         captureTask = nil
         finishTask = nil
+        recoveryTask = nil
+        motionTask = nil
+        mouseMonitors.forEach { NSEvent.removeMonitor($0) }
+        mouseMonitors.removeAll()
+        buffer?.cancel()
+        buffer = nil
+        // A pending start owns its stop until it returns. All other paths share one stop task.
+        if !streamStarting { _ = stopStream() }
         for panel in [border, toolbar].compactMap({ $0 }) {
             panel.orderOut(nil)
             panel.contentView = nil
@@ -96,108 +129,88 @@ final class ScrollingCaptureSession {
         }
         border = nil
         toolbar = nil
-        filter = nil
-        configuration = nil
     }
 
-    private func snapshot() async throws -> CGImage {
-        guard let filter, let configuration else { throw CancellationError() }
-        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+    private func stopStream() -> Task<Void, Error>? {
+        if let streamStopTask { return streamStopTask }
+        guard let stream else { return nil }
+        self.stream = nil
+        let task = Task { try await stream.stopCapture() }
+        streamStopTask = task
+        return task
     }
 
-    private func poll() async throws {
-        while running, !progress.atLimit {
-            try await Task.sleep(for: .milliseconds(320))
-            let candidate = try await snapshot()
-            try await Task.sleep(for: .milliseconds(150))
-            let settled = try await snapshot()
-            try Task.checkCancellation()
-            let result = try await buffer.append(candidate, ifStableWith: settled)
-            try Task.checkCancellation()
-            guard running else { return }
-            apply(result)
-            await updateDimensions()
-        }
-    }
-
-    private func apply(_ result: ScrollingAppendResult?) {
-        switch result {
+    private func apply(_ update: ScrollCaptureUpdate) {
+        guard running, !progress.busy else { return }
+        progress.width = update.width
+        progress.height = update.height
+        progress.frames = update.frames
+        if let preview = update.preview { progress.preview = preview }
+        switch update.result {
         case .appended(let pixels):
+            recoveryTask?.cancel()
+            recoveryTask = nil
             progress.phase = .appended
             progress.lastAdded = pixels
         case .unchanged:
-            progress.phase = .unchanged
+            // A rollback to the accepted frame reconnects capture without adding duplicate rows.
+            recoveryTask?.cancel()
+            recoveryTask = nil
+            progress.phase = progress.frames > 1 ? .appended : .ready
+        case nil:
+            // Keep success visible while the user reads or pauses.
+            break
         case .noOverlap:
-            progress.phase = .overlap
+            if progress.phase == .overlap { return }
+            progress.phase = .matching
+            guard recoveryTask == nil else { return }
+            recoveryTask = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+                guard let self, self.running, self.progress.phase == .matching else { return }
+                self.progress.phase = .overlap
+                self.recoveryTask = nil
+            }
         case .limitReached:
+            recoveryTask?.cancel()
+            recoveryTask = nil
             progress.phase = .limit
             progress.atLimit = true
-        case nil:
-            // An animation or ongoing smooth scroll must settle before it can become a seam.
-            progress.phase = .moving
         }
     }
 
-    private func updateDimensions() async {
-        let size = await buffer.dimensions()
-        progress.width = size.0
-        progress.height = size.1
-        let preview = await buffer.preview()
-        progress.frames = preview.0
-        progress.preview = preview.1
-        progress.seam = preview.2
+    private func observeScrolling() {
+        if let monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel, handler: { [weak self] event in
+            self?.markScrolling()
+            return event
+        }) { mouseMonitors.append(monitor) }
+        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel, handler: { [weak self] _ in
+            self?.markScrolling()
+        }) { mouseMonitors.append(monitor) }
     }
 
-    private func installEscapeKey() throws {
-        var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        let signature: OSType = 0x52534345
-        let result = InstallEventHandler(GetApplicationEventTarget(), { _, event, data in
-            guard let event, let data else { return OSStatus(eventNotHandledErr) }
-            var id = EventHotKeyID()
-            guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
-                                    MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr,
-                  id.signature == 0x52534345 else { return OSStatus(eventNotHandledErr) }
-            let session = Unmanaged<ScrollingCaptureSession>.fromOpaque(data).takeUnretainedValue()
-            MainActor.assumeIsolated { session.onCancel?() }
-            return noErr
-        }, 1, &type, Unmanaged.passUnretained(self).toOpaque(), &escapeHandler)
-        guard result == noErr else { throw ScrollCaptureFailure.escapeUnavailable }
-        // A temporary hotkey keeps Escape available while the user scrolls in another app,
-        // without requiring Accessibility permission for a global keyboard monitor.
-        guard RegisterEventHotKey(UInt32(kVK_Escape), 0, EventHotKeyID(signature: signature, id: 1),
-                                  GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &escapeKey) == noErr else {
-            throw ScrollCaptureFailure.escapeUnavailable
+    private func markScrolling() {
+        let global = region.offsetBy(dx: screen.frame.minX, dy: screen.frame.minY)
+        guard running, !progress.busy, global.contains(NSEvent.mouseLocation) else { return }
+        progress.isScrolling = true
+        motionTask?.cancel()
+        motionTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+            self?.progress.isScrolling = false
         }
     }
 
     private func finish(opensEditor: Bool = false) {
-        guard running, !progress.busy else { return }
-        let keepAcceptedOnly = progress.phase == .overlap || progress.atLimit
+        guard running, !progress.busy, progress.frames > 0, let buffer else { return }
         progress.busy = true
-        let polling = captureTask
-        polling?.cancel()
         finishTask = Task { [weak self] in
             guard let self else { return }
-            await polling?.value
-            guard self.running else { return }
             do {
-                if !keepAcceptedOnly {
-                    let candidate = try await self.snapshot()
-                    try await Task.sleep(for: .milliseconds(180))
-                    let settled = try await self.snapshot()
-                    try Task.checkCancellation()
-                    let result = try await self.buffer.append(candidate, ifStableWith: settled)
-                    self.apply(result)
-                    await self.updateDimensions()
-                    guard self.running else { return }
-                    // Give the user an explicit choice to retain the accepted portion after a missed overlap.
-                    if result == nil || result == .noOverlap {
-                        self.progress.busy = false
-                        self.resumePolling()
-                        return
-                    }
-                }
-                let image = try await self.buffer.image()
+                await self.captureTask?.value
+                try Task.checkCancellation()
+                guard self.running else { return }
+                try await self.stopStream()?.value
+                // Drain pending frames before reading the final image; never require a second click.
+                let image = try await buffer.finish()
                 try Task.checkCancellation()
                 guard self.running else { return }
                 self.stop()
@@ -211,22 +224,9 @@ final class ScrollingCaptureSession {
         }
     }
 
-    private func resumePolling() {
-        captureTask = Task { [weak self] in
-            guard let self else { return }
-            do { try await self.poll() }
-            catch is CancellationError {}
-            catch {
-                guard self.running else { return }
-                self.stop()
-                self.onError?(error)
-            }
-        }
-    }
-
     private func showControls() {
-        let globalRegion = region.offsetBy(dx: screen.frame.minX, dy: screen.frame.minY)
-        let border = NSPanel(contentRect: globalRegion.insetBy(dx: -2, dy: -2), styleMask: .borderless,
+        let global = region.offsetBy(dx: screen.frame.minX, dy: screen.frame.minY)
+        let border = NSPanel(contentRect: global.insetBy(dx: -2, dy: -2), styleMask: .borderless,
                              backing: .buffered, defer: false)
         border.isReleasedWhenClosed = false
         border.isOpaque = false
@@ -235,17 +235,20 @@ final class ScrollingCaptureSession {
         border.ignoresMouseEvents = true
         border.hidesOnDeactivate = false
         border.level = .floating
-        border.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        // Controls belong to the current Space instead of following the user between desktops.
+        border.collectionBehavior = [.fullScreenAuxiliary, .transient, .ignoresCycle]
         border.contentView = ScrollCaptureBorder()
         self.border = border
         border.orderFrontRegardless()
 
-        let visible = screen.visibleFrame
-        let size = NSSize(width: min(660, visible.width - 24), height: 112)
-        var origin = NSPoint(x: globalRegion.midX - size.width / 2, y: globalRegion.maxY + 10)
-        if origin.y + size.height > visible.maxY { origin.y = globalRegion.minY - size.height - 10 }
-        origin.x = max(visible.minX + 8, min(origin.x, visible.maxX - size.width - 8))
-        origin.y = max(visible.minY + 8, min(origin.y, visible.maxY - size.height - 8))
+        let visible = screen.visibleFrame.insetBy(dx: 8, dy: 8)
+        let size = NSSize(width: min(244, visible.width), height: min(568, visible.height))
+        let right = global.maxX + 10
+        let left = global.minX - size.width - 10
+        let x = right + size.width <= visible.maxX ? right
+            : left >= visible.minX ? left : visible.maxX - size.width
+        let origin = NSPoint(x: max(visible.minX, x),
+                             y: max(visible.minY, min(global.maxY - size.height, visible.maxY - size.height)))
         let panel = ScrollCapturePanel(contentRect: NSRect(origin: origin, size: size),
                                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
@@ -254,53 +257,145 @@ final class ScrollingCaptureSession {
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
         panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.collectionBehavior = [.fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.appearance = Preferences.shared.appearance.native
         panel.title = L("长截屏")
-        panel.onEscape = { [weak self] in self?.onCancel?() }
         panel.contentView = NSHostingView(rootView: ScrollCaptureToolbar(progress: progress,
-            finish: { [weak self] in self?.finish() }, edit: { [weak self] in self?.finish(opensEditor: true) }, cancel: { [weak self] in self?.onCancel?() },
-            reselect: { [weak self] in self?.onReselect?() }).ignoresSafeArea())
+            finish: { [weak self] in self?.finish() }, edit: { [weak self] in self?.finish(opensEditor: true) },
+            cancel: { [weak self] in self?.onCancel?() }, reselect: { [weak self] in self?.onReselect?() })
+            .ignoresSafeArea())
         toolbar = panel
-        panel.makeKeyAndOrderFront(nil)
+        // Leave the foreground app and its keyboard focus alone while showing progress.
+        panel.orderFrontRegardless()
     }
 }
 
-private actor ScrollCaptureBuffer {
+private struct ScrollCaptureUpdate: @unchecked Sendable {
+    var result: ScrollingAppendResult?
+    var width: Int
+    var height: Int
+    var frames: Int
+    var preview: CGImage?
+}
+
+/// The bounded system queue owns all stitching. Never enqueue a full image and Task per frame.
+private final class ScrollCaptureBuffer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    let queue = DispatchQueue(label: "Rimva.ScrollCapture", qos: .userInitiated)
+    private let onUpdate: @Sendable (ScrollCaptureUpdate) -> Void
+    private let onError: @Sendable (Error) -> Void
     private var stitcher: ScrollingStitcher?
-    private var lastFrame: CGImage?
-    private var seam: CGFloat?
-    func begin(_ image: CGImage) throws { stitcher = try ScrollingStitcher(first: image); lastFrame = image; seam = nil }
-    func append(_ candidate: CGImage, ifStableWith settled: CGImage) throws -> ScrollingAppendResult? {
-        guard ScrollingStitcher.framesMatch(candidate, settled) else { return nil }
-        guard var current = stitcher else { throw ScrollingStitchingError.invalidDimensions }
-        let result = try current.append(settled)
-        stitcher = current
-        if case .appended = result {
-            lastFrame = settled
-            seam = current.lastAppendStart.map { CGFloat($0) / CGFloat(settled.height) }
-        }
-        return result
+    private var accepting = true
+    private var latestResult: ScrollingAppendResult?
+    private let publishInterval = 1.0 / 15.0
+    private var lastPublish = -Double.infinity
+    private var publishScheduled = false
+    private var previewDirty = false
+    private var terminalError: Error?
+
+    init(onUpdate: @escaping @Sendable (ScrollCaptureUpdate) -> Void, onError: @escaping @Sendable (Error) -> Void) {
+        self.onUpdate = onUpdate
+        self.onError = onError
     }
-    func dimensions() -> (Int, Int) { (stitcher?.width ?? 0, stitcher?.height ?? 0) }
-    func preview() -> (Int, CGImage?, CGFloat?) { (stitcher?.frameCount ?? 0, lastFrame, seam) }
-    func image() throws -> CGImage {
-        guard let stitcher else { throw ScrollingStitchingError.invalidDimensions }
-        return try stitcher.image()
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard accepting, type == .screen, sampleBuffer.isValid,
+              let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let status = attachments.first?[.status] as? Int,
+              status == SCFrameStatus.complete.rawValue,
+              let pixels = sampleBuffer.imageBuffer else { return }
+        autoreleasepool {
+            do {
+                // Mutate the stored value directly. A temporary stitcher keeps its strips
+                // shared and forces Swift to copy their growing list on every append.
+                if let result = try stitcher?.append(pixelBuffer: pixels) {
+                    // Static frames neither redraw the preview nor erase a missed-overlap warning.
+                    if result == .unchanged {
+                        guard latestResult == .noOverlap else { return }
+                        latestResult = .unchanged
+                        schedulePublish()
+                        return
+                    }
+                    latestResult = result
+                    if case .appended = result { previewDirty = true }
+                    if result == .limitReached { accepting = false }
+                } else {
+                    stitcher = try ScrollingStitcher(firstPixelBuffer: pixels)
+                    previewDirty = true
+                }
+                schedulePublish()
+            } catch {
+                accepting = false
+                terminalError = error
+                onError(error)
+            }
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        queue.async { [self] in
+            guard accepting else { return }
+            accepting = false
+            terminalError = error
+            onError(error)
+        }
+    }
+
+    private func schedulePublish() {
+        guard !publishScheduled else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let delay = publishInterval - (now - lastPublish)
+        if delay <= 0 {
+            publish()
+        } else {
+            publishScheduled = true
+            // Coalesce preview work, including a final scroll with no following frame.
+            queue.asyncAfter(deadline: .now() + delay) { [self] in
+                publishScheduled = false
+                publish()
+            }
+        }
+    }
+
+    private func publish() {
+        guard let stitcher else { return }
+        do {
+            // Fit the actual sidebar at Retina scale instead of building a 2400px-tall thumbnail.
+            let preview = previewDirty ? try stitcher.preview(maximumWidth: 220, maximumHeight: 760) : nil
+            previewDirty = false
+            lastPublish = ProcessInfo.processInfo.systemUptime
+            onUpdate(ScrollCaptureUpdate(result: latestResult, width: stitcher.width, height: stitcher.height,
+                                         frames: stitcher.frameCount, preview: preview))
+        } catch { accepting = false; terminalError = error; onError(error) }
+    }
+
+    func cancel() { queue.async { [self] in accepting = false; stitcher = nil } }
+
+    func finish() async throws -> CGImage {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { [self] in
+                accepting = false
+                do {
+                    if let terminalError { throw terminalError }
+                    guard let stitcher else { throw ScrollingStitchingError.invalidDimensions }
+                    continuation.resume(returning: try stitcher.image())
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
     }
 }
 
 @MainActor
 private final class ScrollCaptureProgress: ObservableObject {
-    enum Phase { case ready, appended, unchanged, moving, overlap, limit }
+    enum Phase { case ready, appended, matching, overlap, limit }
     @Published var phase = Phase.ready
     @Published var width = 0
     @Published var height = 0
+    @Published var frames = 0
+    @Published var lastAdded = 0
     @Published var busy = false
     @Published var atLimit = false
-    @Published var frames = 1
-    @Published var lastAdded = 0
+    @Published var isScrolling = false
     @Published var preview: CGImage?
-    @Published var seam: CGFloat?
 }
 
 private struct ScrollCaptureToolbar: View {
@@ -312,40 +407,50 @@ private struct ScrollCaptureToolbar: View {
     @ObservedObject private var preferences = Preferences.shared
 
     var body: some View {
-        HStack(spacing: 10) {
-            if let preview = progress.preview {
-                Image(decorative: preview, scale: 1)
-                    .resizable().aspectRatio(contentMode: .fit)
-                    .overlay {
-                        if let seam = progress.seam {
-                            GeometryReader { geometry in
-                                Rectangle().fill(Color(nsColor: preferences.palette.accent)).frame(height: 1)
-                                    .offset(y: geometry.size.height * seam)
-                            }
-                        }
-                    }
-                    .frame(maxWidth: 90, maxHeight: 84)
-                    .help(L("最近一段；横线为拼接位置"))
-            }
-            VStack(spacing: 8) {
+        VStack(spacing: 10) {
             HStack {
-                Text(L("已拼接 %d 段", progress.frames)).font(.system(size: 12, weight: .medium))
+                Text(L("完整预览")).font(.system(size: 12, weight: .medium))
                 Spacer()
-                Text("\(progress.width) × \(progress.height) px")
-                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(Color(nsColor: preferences.palette.secondary))
+                Text(L("已拼接 %d 段", progress.frames)).font(.system(size: 11))
+                    .foregroundStyle(Color(nsColor: preferences.palette.secondary))
             }
-            if progress.lastAdded > 0 {
-                Text(L("最近新增 %d px", progress.lastAdded)).font(.system(size: 11)).frame(maxWidth: .infinity, alignment: .leading)
+            GeometryReader { geometry in
+                ZStack {
+                    Color(nsColor: preferences.palette.canvas)
+                    if let preview = progress.preview {
+                        Image(decorative: preview, scale: 1).resizable().aspectRatio(contentMode: .fit)
+                            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+            }
+            .accessibilityLabel(L("完整拼接图，%d × %d 像素", progress.width, progress.height))
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: statusIcon).frame(width: 12)
+                    Text(status).font(.system(size: 12, weight: .medium))
+                }
+                .foregroundStyle(Color(nsColor: progress.phase == .overlap ? preferences.palette.warning : preferences.palette.text))
+                Text(detail).font(.system(size: 11)).lineLimit(3)
+                    .foregroundStyle(Color(nsColor: preferences.palette.secondary))
+                Text("\(progress.width) × \(progress.height) px")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Color(nsColor: preferences.palette.secondary))
+            }
+            .frame(maxWidth: .infinity, minHeight: 66, alignment: .topLeading)
+            HStack(spacing: 8) {
+                action(L("重新框选"), action: reselect).disabled(progress.busy)
+                action(L("取消"), action: cancel).help("Esc")
             }
             HStack(spacing: 8) {
-                Text(status).font(.system(size: 11)).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                    .foregroundStyle(Color(nsColor: progress.phase == .overlap ? preferences.palette.warning : preferences.palette.secondary))
-                Button(L("重新框选"), action: reselect).buttonStyle(ThemedActionStyle()).disabled(progress.busy)
-                Button(L("取消"), action: cancel).buttonStyle(ThemedActionStyle()).help("Esc")
-                Button(L("在编辑器中打开"), action: edit).buttonStyle(ThemedActionStyle()).disabled(progress.busy)
-                Button(progress.phase == .overlap ? L("保留已拼部分") : L("完成"), action: finish)
-                    .buttonStyle(ThemedActionStyle(prominent: true)).disabled(progress.busy)
-            }
+                action(L("编辑"), action: edit).disabled(progress.busy || progress.frames == 0)
+                Button(action: finish) {
+                    Text(progress.phase == .overlap ? L("保留已拼部分") : L("完成"))
+                        .frame(maxWidth: .infinity)
+                }
+                    .buttonStyle(ThemedActionStyle(prominent: true)).disabled(progress.busy || progress.frames == 0)
             }
         }
         .padding(12)
@@ -353,29 +458,50 @@ private struct ScrollCaptureToolbar: View {
         .background(Color(nsColor: preferences.palette.background), in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(nsColor: preferences.palette.separator), lineWidth: 0.5))
         .environment(\.locale, L10n.locale)
-        .background(InitialFocusReset())
         .focusEffectDisabled()
+    }
+
+    private func action(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Text(title).frame(maxWidth: .infinity) }
+            .buttonStyle(ThemedActionStyle())
+    }
+
+    private var statusIcon: String {
+        if progress.busy { return "hourglass" }
+        if progress.phase == .overlap { return "exclamationmark.triangle" }
+        if progress.isScrolling || progress.phase == .matching { return "arrow.down" }
+        return progress.frames > 1 ? "checkmark.circle" : "arrow.down"
     }
 
     private var status: String {
         if progress.busy { return L("正在生成…") }
+        if progress.frames == 0 { return L("正在开始长截屏…") }
         switch progress.phase {
-        case .ready: return L("向下滚动，停稳后自动拼接")
-        case .appended: return L("已拼接，可继续向下滚动")
-        case .unchanged: return L("画面未变化")
-        case .moving: return L("等待画面停稳")
-        case .overlap: return L("回滚少许，或避开固定侧栏重新框选")
+        case .overlap: return L("未接上新内容")
         case .limit: return L("已达到长度上限")
+        case .matching: return L("正在定位拼接位置…")
+        default:
+            if progress.isScrolling { return L("正在滚动并拼接…") }
+            return progress.frames > 1 ? L("已拼接，可继续滚动") : L("向下滚动开始拼接")
+        }
+    }
+
+    private var detail: String {
+        if progress.frames == 0 { return "" }
+        switch progress.phase {
+        case .overlap: return L("向上回滚少许以接回内容，或重新框选正文。")
+        case .limit: return L("完成后可继续截取下一段。")
+        default:
+            if progress.frames < 2 { return L("已截取首屏，滚动后将在这里显示完整长图。") }
+            return L("最近新增 %d px", progress.lastAdded)
         }
     }
 }
 
 @MainActor
 private final class ScrollCapturePanel: NSPanel {
-    var onEscape: (() -> Void)?
-    override var canBecomeKey: Bool { true }
+    override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
-    override func cancelOperation(_ sender: Any?) { onEscape?() }
 }
 
 @MainActor
@@ -389,11 +515,6 @@ private final class ScrollCaptureBorder: NSView {
 }
 
 private enum ScrollCaptureFailure: LocalizedError {
-    case displayUnavailable, escapeUnavailable
-    var errorDescription: String? {
-        switch self {
-        case .displayUnavailable: return L("显示器已断开，请重新开始长截屏。")
-        case .escapeUnavailable: return L("无法注册 Esc 取消键，请关闭占用 Esc 的应用后重试。")
-        }
-    }
+    case displayUnavailable
+    var errorDescription: String? { L("显示器已断开，请重新开始长截屏。") }
 }

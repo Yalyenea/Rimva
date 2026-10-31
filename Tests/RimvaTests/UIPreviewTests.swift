@@ -76,16 +76,17 @@ final class UIPreviewTests: XCTestCase {
                     launcher.close()
                     let bounds = NSRect(x: 0, y: 0, width: 900, height: 600)
                     let view = CaptureSelectionView(image: try XCTUnwrap(SampleImage.make()), size: bounds.size, windowRects: [bounds])
+                    let content = view.makeContentView()
                     view.toolbarSafeBounds = NSRect(x: 0, y: 60, width: 900, height: 502)
                     view.isWindowMode = true
                     view.updateWindowSelection(at: NSPoint(x: 450, y: 300))
-                    view.layoutSubtreeIfNeeded()
+                    content.layoutSubtreeIfNeeded()
                     let toolbar = try XCTUnwrap(view.subviews.first)
                     try saveView(toolbar, to: output.appendingPathComponent("capture-\(theme.rawValue)-\(code)-\(appearance.rawValue).png"))
                     // Also render the full region toolbar; the window variant has no precision controls.
                     view.isWindowMode = false
                     view.needsLayout = true
-                    view.layoutSubtreeIfNeeded()
+                    content.layoutSubtreeIfNeeded()
                     try saveView(toolbar, to: output.appendingPathComponent("capture-region-\(theme.rawValue)-\(code)-\(appearance.rawValue).png"))
                 }
             }

@@ -9,7 +9,7 @@ enum CaptureMode {
 
 @MainActor
 final class CaptureCoordinator {
-    var onCapture: ((CGImage, Bool) -> Void)?
+    var onCapture: ((CGImage, Bool, CGRect?) -> Void)?
     var onCancel: (() -> Void)?
     var onError: ((Error) -> Void)?
     private(set) var isCapturing = false
@@ -153,9 +153,7 @@ final class CaptureCoordinator {
                 }
                 if self.mode == .scrolling {
                     guard view.canConfirm, let region = view.selectedRect else { NSSound.beep(); return }
-                    let center = CGPoint(x: screen.frame.minX + region.midX, y: primaryTop - screen.frame.minY - region.midY)
-                    let target = selectable.first { $0.frame.contains(center) }?.owningApplication
-                    self.beginScrolling(screen: screen, region: region, target: target.flatMap { NSRunningApplication(processIdentifier: $0.processID) })
+                    self.beginScrolling(screen: screen, region: region)
                     return
                 }
                 guard let image = view.selectedImage() else { NSSound.beep(); return }
@@ -168,7 +166,7 @@ final class CaptureCoordinator {
             panel.onCancel = { [weak self] in self?.cancel() }
             panel.isReleasedWhenClosed = false
             panel.level = .screenSaver
-            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            panel.collectionBehavior = [.fullScreenAuxiliary, .stationary, .transient, .ignoresCycle]
             panel.isOpaque = mode != .window
             panel.backgroundColor = mode == .window ? .clear : .black
             // Explicitly register transparent pixels for clicks; otherwise the live
@@ -176,18 +174,24 @@ final class CaptureCoordinator {
             panel.ignoresMouseEvents = false
             panel.hasShadow = false
             panel.acceptsMouseMovedEvents = true
-            panel.contentView = view
+            panel.contentView = view.makeContentView()
             panels.append(panel)
             views.append(view)
             panel.setFrame(screen.frame, display: false)
         }
-        if mode == .window {
-            try windowKeys.start([53, 36, 76, 49]) { [weak self] key in
+        if mode == .window || mode == .scrolling {
+            // Hover selection accepts Return without making Rimva's windows key.
+            let keys: [UInt32] = mode == .window ? [53, 36, 76, 49] : [53, 36, 76]
+            try windowKeys.start(keys) { [weak self] key in
                 guard let self else { return }
                 switch key {
                 case 53: self.cancel()
                 case 49: self.switchMode()
                 default:
+                    if let view = self.activeView, view.window?.firstResponder is NSTextView {
+                        view.window?.makeFirstResponder(view)
+                        return
+                    }
                     if self.activeView?.canConfirm == true { self.activeView?.onConfirm?(false) }
                     else { NSSound.beep() }
                 }
@@ -222,14 +226,15 @@ final class CaptureCoordinator {
             workspaceObservers.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, self.sessionID == selectionID else { return }
-                    self.cancelSelection()
+                    if name == NSWorkspace.activeSpaceDidChangeNotification { self.cancel() }
+                    else { self.cancelSelection() }
                 }
             })
         }
         panels.forEach { $0.orderFrontRegardless() }
         if let view = views.first(where: { $0.window?.frame.contains(NSEvent.mouseLocation) == true }), let panel = view.window {
             activeView = view
-            if mode != .window {
+            if mode != .window && mode != .scrolling {
                 panel.makeKey()
                 panel.makeFirstResponder(view)
             }
@@ -250,10 +255,10 @@ final class CaptureCoordinator {
         captureTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let image = try await NativeWindowCapture.image(of: window.windowID, includesCursor: self.includesCursor)
+                let result = try await NativeWindowCapture.capture(of: window.windowID, includesCursor: self.includesCursor)
                 try Task.checkCancellation()
                 guard self.sessionID == id else { return }
-                self.finish(image, opensEditor: opensEditor)
+                self.finish(result.image, opensEditor: opensEditor, windowBounds: result.windowBounds)
             } catch is CancellationError {
                 // Cancellation already released the capture session.
             } catch {
@@ -264,19 +269,19 @@ final class CaptureCoordinator {
         }
     }
 
-    private func finish(_ image: CGImage, opensEditor: Bool = false) {
+    private func finish(_ image: CGImage, opensEditor: Bool = false, windowBounds: CGRect? = nil) {
         cleanUp()
-        onCapture?(image, opensEditor)
+        onCapture?(image, opensEditor, windowBounds)
     }
 
-    private func beginScrolling(screen: NSScreen, region: NSRect, target: NSRunningApplication?) {
+    private func beginScrolling(screen: NSScreen, region: NSRect) {
         guard region.width >= 40, region.height >= 80 else {
             NSSound.beep()
             return
         }
         closeSelection()
-        // Return keyboard input to the chosen content before live scrolling begins.
-        target?.activate(options: [])
+        // Closing the nonactivating selector restores the content's focus without
+        // activating its application (which can switch to another Space).
         let session = ScrollingCaptureSession(screen: screen, region: region, includesCursor: includesCursor)
         session.onComplete = { [weak self] image, opensEditor in self?.finish(image, opensEditor: opensEditor) }
         session.onCancel = { [weak self] in self?.cancel() }

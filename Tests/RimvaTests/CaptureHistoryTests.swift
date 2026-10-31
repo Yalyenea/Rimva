@@ -33,13 +33,15 @@ final class CaptureHistoryTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: folder) }
         let first = history.record(try image())
         let capture = try image(width: 120, height: 60)
-        let second = history.record(capture)
+        let body = CGRect(x: 12, y: 6, width: 96, height: 36)
+        let second = history.record(capture, windowBounds: body)
         await history.flush()
         // Other PNG exports in the same directory do not become history entries.
         try ImageExporter.save(image(), to: folder.appendingPathComponent("unrelated.png"))
         let restored = CaptureHistory(directory: folder)
         try await restored.load()
         XCTAssertEqual(restored.entries.map(\.id), [second.id, first.id])
+        XCTAssertEqual(restored.entries.first?.windowBounds, body)
         let original = try await restored.image(for: try XCTUnwrap(restored.entries.first))
         XCTAssertEqual(original.width, 120)
         XCTAssertEqual(original.height, 60)

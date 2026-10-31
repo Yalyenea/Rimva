@@ -20,10 +20,14 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     }
 
     private let image: CGImage?
-    private let preview: NSImage?
     private let windowRects: [NSRect]
     private var selection: NSRect?
     private var drag: Drag?
+    private var hasCommittedScrollingSelection = false
+    private var canHoverWindows: Bool {
+        isWindowMode || (isScrollingMode && !hasCommittedScrollingSelection && drag == nil)
+    }
+    private var canAdjustSelection: Bool { !isScrollingMode || hasCommittedScrollingSelection }
     private var startPoint = NSPoint.zero
     private var startRect = NSRect.zero
     private var tracking: NSTrackingArea?
@@ -42,12 +46,11 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     private var selectedRatio: CGFloat? { [nil, CGFloat(1), CGFloat(4) / 3, CGFloat(16) / 9][ratioIndex] }
 
     private enum Drag {
-        case create, move, resize(Int)
+        case windowCandidate, create, move, resize(Int)
     }
 
     init(image: CGImage?, size: NSSize, windowRects: [NSRect]) {
         self.image = image
-        preview = image.map { NSImage(cgImage: $0, size: size) }
         self.windowRects = windowRects
         toolbarSafeBounds = NSRect(origin: .zero, size: size)
         super.init(frame: NSRect(origin: .zero, size: size))
@@ -134,7 +137,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         if isWindowMode {
             setAccessibilityLabel(L("窗口截图。单击窗口截图，空格切换区域，Escape 取消。"))
         } else {
-            setAccessibilityLabel(isScrollingMode ? L("长截屏选区。拖动选择后按回车开始，Escape 取消。") : L("截图选区。拖动选择，空格切换窗口，回车截图，Escape 取消。"))
+            setAccessibilityLabel(isScrollingMode ? L("长截屏选区。单击选择窗口或拖动框选，回车开始，Escape 取消。") : L("截图选区。拖动选择，空格切换窗口，回车截图，Escape 取消。"))
         }
         needsLayout = true; needsDisplay = true
         toolbar.needsDisplay = true
@@ -146,12 +149,25 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         needsDisplay = true
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func makeContentView() -> NSView {
+        guard let image else { return self }
+        let content = NSView(frame: bounds)
+        content.wantsLayer = true
+        let backdrop = CaptureBackdropView(image: image, frame: content.bounds)
+        backdrop.autoresizingMask = [.width, .height]
+        content.addSubview(backdrop)
+        frame = content.bounds
+        autoresizingMask = [.width, .height]
+        content.addSubview(self)
+        return content
+    }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func layout() {
         super.layout()
-        let showPrecision = selection != nil && !isWindowMode && !isFullScreenMode
+        let showPrecision = selection != nil && !isWindowMode && !isFullScreenMode && canAdjustSelection
         let buttons = isScrollingMode ? [cancelButton, confirmButton] : [editorButton, cancelButton, confirmButton]
         // Text width + 14-point icon + 5-point gap + symmetric 8-point padding.
         let actionWidths = buttons.map { ceil($0.attributedTitle.size().width + 35) }
@@ -247,7 +263,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     override func resetCursorRects() {
         if isFullScreenMode { addCursorRect(bounds, cursor: .arrow); return }
         addCursorRect(bounds, cursor: isWindowMode ? .pointingHand : .crosshair)
-        guard !isWindowMode, let selection else { return }
+        guard !isWindowMode, canAdjustSelection, let selection else { return }
         addCursorRect(selection, cursor: .openHand)
         for (index, point) in handles(for: selection).enumerated() {
             let cursor: NSCursor = [1, 5].contains(index) ? .resizeUpDown : ([3, 7].contains(index) ? .resizeLeftRight : .crosshair)
@@ -259,23 +275,24 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         selection = nil
         selectedWindowIndex = nil
         drag = nil
+        hasCommittedScrollingSelection = false
         refresh()
     }
 
     func updateWindowSelection(at point: NSPoint) {
-        guard isWindowMode else { return }
+        guard canHoverWindows else { return }
         selectedWindowIndex = windowRects.firstIndex(where: { $0.contains(point) })
         selection = selectedWindowIndex.map { windowRects[$0].intersection(bounds) }
         refresh()
     }
 
     override func mouseEntered(with event: NSEvent) {
-        if isWindowMode { onActivate?(); updateWindowSelection(at: convert(event.locationInWindow, from: nil)) }
+        if canHoverWindows { onActivate?(); updateWindowSelection(at: convert(event.locationInWindow, from: nil)) }
     }
 
     override func mouseMoved(with event: NSEvent) {
         pointer = clamped(convert(event.locationInWindow, from: nil)); needsDisplay = true
-        if isWindowMode { onActivate?(); updateWindowSelection(at: convert(event.locationInWindow, from: nil)) }
+        if canHoverWindows { onActivate?(); updateWindowSelection(at: convert(event.locationInWindow, from: nil)) }
     }
 
     override func mouseExited(with event: NSEvent) { pointer = nil; needsDisplay = true }
@@ -297,6 +314,12 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
             return
         }
         startPoint = point
+        if isScrollingMode && !hasCommittedScrollingSelection {
+            updateWindowSelection(at: point)
+            // Keep the suggested window until the gesture distinguishes a click from a manual drag.
+            drag = .windowCandidate
+            return
+        }
         if let selection {
             startRect = selection
             if let handle = handles(for: selection).firstIndex(where: { hypot($0.x - point.x, $0.y - point.y) <= 9 }) {
@@ -310,6 +333,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
                 return
             }
         }
+        selectedWindowIndex = nil
         selection = NSRect(origin: point, size: .zero)
         startRect = .zero
         drag = .create
@@ -321,7 +345,13 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         let point = clamped(convert(event.locationInWindow, from: nil))
         pointer = point
         switch drag {
-        case .create:
+        case .windowCandidate, .create:
+            if case .windowCandidate = drag {
+                guard hypot(point.x - startPoint.x, point.y - startPoint.y) >= 3 else { return }
+                hasCommittedScrollingSelection = true
+                selectedWindowIndex = nil
+                self.drag = .create
+            }
             var end = point
             if let ratio = selectedRatio {
                 let dx = point.x - startPoint.x, dy = point.y - startPoint.y
@@ -349,33 +379,27 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if case .windowCandidate? = drag {
+            hasCommittedScrollingSelection = selection != nil
+        }
         drag = nil
         refresh()
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        if let preview {
-            preview.draw(in: bounds)
-            NSColor.black.withAlphaComponent(0.38).setFill()
-            bounds.fill()
-        } else {
-            // Window selection stays live; only dim the desktop outside the hovered window.
-            let mask = NSBezierPath(rect: bounds)
-            if let selection, !selection.isEmpty { mask.appendRect(selection) }
-            mask.windingRule = .evenOdd
-            NSColor.black.withAlphaComponent(0.22).setFill()
-            mask.fill()
-        }
+        // The screenshot lives in its own layer; clear the transparent overlay on each redraw.
+        if image != nil { NSGraphicsContext.current?.cgContext.clear(bounds) }
+        let mask = NSBezierPath(rect: bounds)
+        if let selection, !selection.isEmpty { mask.appendRect(selection) }
+        mask.windingRule = .evenOdd
+        NSColor.black.withAlphaComponent(image == nil ? 0.22 : 0.38).setFill()
+        mask.fill()
         if let selection, selection.width > 0, selection.height > 0 {
-            NSGraphicsContext.saveGraphicsState()
-            NSBezierPath(rect: selection).addClip()
-            preview?.draw(in: bounds)
-            NSGraphicsContext.restoreGraphicsState()
             Preferences.shared.palette.accent.setStroke()
             let outline = NSBezierPath(rect: selection.insetBy(dx: 0.5, dy: 0.5))
             outline.lineWidth = 2
             outline.stroke()
-            if !isWindowMode && !isFullScreenMode {
+            if !isWindowMode && !isFullScreenMode && canAdjustSelection {
                 for point in handles(for: selection) {
                     let handle = NSBezierPath(roundedRect: NSRect(x: point.x - 4, y: point.y - 4, width: 8, height: 8), xRadius: 2, yRadius: 2)
                     NSColor.white.setFill()
@@ -399,7 +423,16 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     func selectedImage() -> CGImage? {
         // Window mode passes its selected window ID to ScreenCaptureKit, never a desktop crop.
         guard !isWindowMode, let image, let pixelRect, pixelRect.width >= 1, pixelRect.height >= 1 else { return nil }
-        return image.cropping(to: pixelRect)
+        if pixelRect == CGRect(x: 0, y: 0, width: image.width, height: image.height) { return image }
+        guard let colorSpace = image.colorSpace,
+              let cropped = image.cropping(to: pixelRect),
+              let context = CGContext(data: nil, width: cropped.width, height: cropped.height,
+                                      bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: colorSpace,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        // A CGImage subimage retains the entire screen backing; keep only the selected pixels.
+        context.draw(cropped, in: CGRect(x: 0, y: 0, width: cropped.width, height: cropped.height))
+        return context.makeImage()
     }
 
     private var pixelRect: CGRect? {
@@ -442,6 +475,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
             selection.origin.x = min(bounds.maxX - selection.width, max(0, selection.minX + dx * scaleX))
             selection.origin.y = min(bounds.maxY - selection.height, max(0, selection.minY + dy * scaleY))
         }
+        if isScrollingMode { hasCommittedScrollingSelection = true }
         self.selection = selection; refresh()
     }
 
@@ -491,7 +525,9 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         let destination = NSRect(x: box.minX + (sample.minX - source.minX) * 6,
                                  y: box.maxY - (sample.maxY - source.minY) * 6,
                                  width: sample.width * 6, height: sample.height * 6)
-        NSImage(cgImage: crop, size: .zero).draw(in: destination)
+        let magnified = NSImage(cgImage: crop, size: .zero)
+        magnified.cacheMode = .never
+        magnified.draw(in: destination)
         NSColor.white.setStroke()
         let path = NSBezierPath(rect: box); path.lineWidth = 2; path.stroke()
         let cross = NSBezierPath()
@@ -680,5 +716,36 @@ private final class CaptureDimensionCell: NSTextFieldCell {
             CaptureToolbarDrawing.label(stringValue, in: cellFrame,
                                         font: font ?? .monospacedDigitSystemFont(ofSize: 12, weight: .regular))
         }
+    }
+}
+
+/// A separate image layer avoids routing a full display through the overlay's CPU drawing context.
+@MainActor
+private final class CaptureBackdropView: NSView {
+    private let image: CGImage
+    override var wantsUpdateLayer: Bool { true }
+
+    init(image: CGImage, frame: NSRect) {
+        self.image = image
+        super.init(frame: frame)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func updateLayer() {
+        layer?.contents = image
+        layer?.contentsGravity = .resize
+        if let window { layer?.contentsScale = window.backingScaleFactor }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        needsDisplay = true
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsDisplay = true
     }
 }

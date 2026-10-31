@@ -272,7 +272,7 @@ final class ScrollingStitcherTests: XCTestCase {
         try assertPixels(stitcher.image(), equalTo: first)
     }
 
-    func testMovingScrollbarOutsideOverlapCannotBeRepeated() throws {
+    func testMovingScrollbarDoesNotBlockMatchingContent() throws {
         func frame(_ offset: Int, thumb: Int) throws -> CGImage {
             try fixture(width: 320, height: 96) { x, y in
                 if x >= 316 {
@@ -283,8 +283,15 @@ final class ScrollingStitcherTests: XCTestCase {
         }
         let first = try frame(0, thumb: 40)
         var stitcher = try ScrollingStitcher(first: first)
-        XCTAssertEqual(try stitcher.append(frame(60, thumb: 48)), .noOverlap)
-        try assertPixels(stitcher.image(), equalTo: first)
+        // A narrow moving scrollbar must not invalidate the correctly aligned document.
+        XCTAssertEqual(try stitcher.append(frame(60, thumb: 48)), .appended(pixels: 60))
+        let output = try stitcher.image()
+        XCTAssertEqual(output.height, 156)
+        for y in 0..<output.height {
+            for x in 0..<316 {
+                XCTAssertEqual(pixel(output, x: x, y: y), documentPixel(x, y))
+            }
+        }
     }
 
     func testUpwardPeriodicScrollWithShortReverseOverlapCannotAppend() throws {

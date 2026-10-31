@@ -24,12 +24,14 @@ enum EditorTool: String, CaseIterable, Identifiable {
 @MainActor
 final class EditorSession: ObservableObject {
     private struct Snapshot: Equatable { var state: EditState; var style: BackgroundStyle }
-    @Published private(set) var image: CGImage?
+    private(set) var revision: UInt64 = 0
+    @Published private(set) var image: CGImage? { didSet { revision &+= 1 } }
     @Published var historyShown = false
     var captureID: UUID?
-    @Published var state = EditState() { didSet { updateHistory() } }
+    @Published var state = EditState() { didSet { if state != oldValue { revision &+= 1 }; updateHistory() } }
     @Published var style = BackgroundStyle() {
         didSet {
+            if style != oldValue { revision &+= 1 }
             updateHistory()
             if style != Preferences.shared.defaultStyle { Preferences.shared.defaultStyle = style }
         }
@@ -84,12 +86,12 @@ final class EditorSession: ObservableObject {
     var selected: Annotation? { state.annotations.first { $0.id == selectedID } }
     var outputSize: CGSize { guard let image else { return .zero }; return ImageRenderer.outputSize(image: image, state: state, style: style) }
 
-    func load(_ image: CGImage) {
+    func load(_ image: CGImage, windowBounds: CGRect? = nil) {
         historyShown = false
         captureID = nil
         self.image = image
         style = Preferences.shared.defaultStyle
-        state = EditState()
+        state = EditState(windowBounds: windowBounds)
         tool = .select
         selectedID = nil
         pendingCrop = nil
@@ -165,12 +167,14 @@ final class EditorSession: ObservableObject {
         finishEditing?()
         tool = value
         if value != .select { selectedID = nil }
-        if value == .crop, let image { pendingCrop = state.crop ?? CGRect(x: 0, y: 0, width: image.width, height: image.height) }
+        if value == .crop, let image { pendingCrop = ImageRenderer.sourceRect(image: image, state: state, style: style) }
         else { pendingCrop = nil }
     }
     func applyCrop() {
-        guard let pendingCrop, pendingCrop.width >= 2, pendingCrop.height >= 2 else { return }
-        if pendingCrop.integral == state.crop { self.pendingCrop = nil; tool = .select; return }
+        guard let image, let pendingCrop, pendingCrop.width >= 2, pendingCrop.height >= 2 else { return }
+        if pendingCrop.integral == ImageRenderer.sourceRect(image: image, state: state, style: style) {
+            self.pendingCrop = nil; tool = .select; return
+        }
         checkpoint(); state.crop = pendingCrop.integral; self.pendingCrop = nil; tool = .select
     }
     func notify(_ message: String) {

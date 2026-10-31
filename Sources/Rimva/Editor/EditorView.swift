@@ -7,10 +7,42 @@ import UniformTypeIdentifiers
 enum EditorToolbarMetrics {
     static let height: CGFloat = 34
     static let buttonSide: CGFloat = 26
+    static let horizontalInset: CGFloat = 10
+    static let itemSpacing: CGFloat = 2
+    static let windowControlDiameter: CGFloat = 12
+    static let windowControlPitch: CGFloat = 20
+    static let windowControlsWidth = windowControlDiameter + 2 * windowControlPitch
+    static let windowControlsSpace = windowControlsWidth + 12 - itemSpacing
 }
 
 final class EditorWindow: NSWindow {
     weak var session: EditorSession?
+
+    override func update() {
+        alignWindowControls()
+        super.update()
+    }
+
+    func alignWindowControls() {
+        guard let content = contentView else { return }
+        let centerY = content.isFlipped ? EditorToolbarMetrics.height / 2
+            : content.bounds.height - EditorToolbarMetrics.height / 2
+        let types: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        for (index, type) in types.enumerated() {
+            guard let button = standardWindowButton(type), let container = button.superview else { continue }
+            // Native circles have a transparent rim. Space the visible circles from the
+            // same leading inset as the toolbar, keeping a 12 pt visual gap before its tools.
+            let centerX = EditorToolbarMetrics.horizontalInset + EditorToolbarMetrics.windowControlDiameter / 2
+                + CGFloat(index) * EditorToolbarMetrics.windowControlPitch
+            let center = content.convert(NSPoint(x: centerX, y: centerY), to: container)
+            let alignment = button.alignmentRect(forFrame: button.frame)
+            let origin = NSPoint(x: button.frame.minX + center.x - alignment.midX,
+                                 y: button.frame.minY + center.y - alignment.midY)
+            // AppKit can relayout the titlebar after activation or resizing. An unchanged
+            // frame must not invalidate another window update while the app is idle.
+            if button.frame.origin != origin { button.setFrameOrigin(origin) }
+        }
+    }
 
     override func sendEvent(_ event: NSEvent) {
         // The window receives letters even before a canvas click gives it focus.
@@ -252,8 +284,8 @@ struct EditorView: View {
         }
     }
     private var toolbar: some View {
-        HStack(spacing: 2) {
-            Color.clear.frame(width: 66, height: EditorToolbarMetrics.height)
+        HStack(spacing: EditorToolbarMetrics.itemSpacing) {
+            Color.clear.frame(width: EditorToolbarMetrics.windowControlsSpace, height: EditorToolbarMetrics.height)
             HStack(spacing: 1) {
                 ForEach(EditorTool.allCases) { tool in
                     IconButton(title: tool.title, symbol: tool.symbol, shortcut: tool.shortcut.uppercased(), active: session.tool == tool) { session.selectTool(tool) }
@@ -282,7 +314,7 @@ struct EditorView: View {
                     Button(L("在访达中显示"), action: controller.revealSavedImage).disabled(session.savedURL == nil)
                 }
             IconButton(title: L("复制成图"), symbol: "square.on.square", shortcut: "⌘↵", primary: true, action: controller.copyImage).disabled(session.image == nil || session.historyShown)
-        }.padding(.horizontal, 10).frame(height: EditorToolbarMetrics.height).background(Color.rimvaSurface)
+        }.padding(.horizontal, EditorToolbarMetrics.horizontalInset).frame(height: EditorToolbarMetrics.height).background(Color.rimvaSurface)
     }
     private var divider: some View { Rectangle().fill(Color(nsColor: preferences.palette.separator)).frame(width: 1, height: 14).padding(.horizontal, 4) }
     private var viewportControls: some View {

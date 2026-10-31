@@ -14,6 +14,7 @@ final class BackgroundImageTests: XCTestCase {
     }
 
     override func tearDownWithError() throws {
+        BackgroundImages.clearDecodedCache()
         try FileManager.default.removeItem(at: folder)
     }
 
@@ -89,6 +90,57 @@ final class BackgroundImageTests: XCTestCase {
     func testTransparentBackgroundPreservesAlpha() throws {
         let path = try save(fixture(width: 6, height: 6) { _, _ in [0, 0, 0, 0] }, name: "alpha.png").path
         XCTAssertEqual(pixel(try render(style: imageStyle(light: path)), x: 0, y: 0), [0, 0, 0, 0])
+    }
+
+    func testBackgroundDecodeUsesBothDeviceScales() throws {
+        let url = BackgroundPreset.allCases[0].imageURL
+        let context = try bitmap(width: 720, height: 480)
+        let size = CGSize(width: 2_880, height: 1_920)
+        context.scaleBy(x: 0.125, y: 0.125)
+        let preview = try ImageRenderer.backgroundImage(url: url, size: size, in: context)
+        XCTAssertLessThanOrEqual(preview.width, 512)
+        XCTAssertLessThanOrEqual(preview.height, 512)
+
+        // A taller device transform must retain vertical detail as well as horizontal detail.
+        context.scaleBy(x: 1, y: 2)
+        let taller = try ImageRenderer.backgroundImage(url: url, size: size, in: context)
+        XCTAssertGreaterThan(taller.width, preview.width)
+        XCTAssertLessThanOrEqual(taller.width, 1_024)
+    }
+
+    func testExportPreservesFineBackgroundDetailAfterSmallPreview() throws {
+        let background = try fixture(width: 1_024, height: 2) { x, _ in
+            x.isMultiple(of: 2) ? [255, 0, 0, 255] : [0, 0, 255, 255]
+        }
+        let url = try save(background, name: "stripes.png")
+        let context = try bitmap(width: 128, height: 1)
+        context.scaleBy(x: 0.125, y: 0.125)
+        let source = try fixture(width: 1_024, height: 2) { _, _ in [0, 0, 0, 0] }
+        let style = BackgroundStyle(padding: 0, rounded: false, shadow: .off, source: .image, lightImagePath: url.path)
+        try ImageRenderer.draw(image: source, state: EditState(), style: style, in: context)
+
+        let output = try ImageRenderer.render(image: source, state: EditState(), style: style)
+        XCTAssertEqual(output.width, 1_024)
+        XCTAssertEqual(output.height, 2)
+        for x in [20, 21, 510, 511, 1_000, 1_001] {
+            XCTAssertEqual(pixel(output, x: x, y: 0), pixel(background, x: x, y: 0))
+        }
+    }
+
+    func testClearingDecodedCacheForcesFreshDecode() throws {
+        let url = try save(fixture(width: 6, height: 6) { _, _ in [255, 0, 0, 255] }, name: "cache.png")
+        let original = try XCTUnwrap(BackgroundImages.thumbnail(url: url))
+        XCTAssertTrue(original === BackgroundImages.thumbnail(url: url))
+        BackgroundImages.clearDecodedCache()
+        let reloaded = try XCTUnwrap(BackgroundImages.thumbnail(url: url))
+        XCTAssertFalse(original === reloaded)
+        XCTAssertEqual(pixel(original, x: 0, y: 0), pixel(reloaded, x: 0, y: 0))
+    }
+
+    private func bitmap(width: Int, height: Int) throws -> CGContext {
+        try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                               space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
     }
 
     private func imageStyle(light: String?, dark: String? = nil) -> BackgroundStyle {

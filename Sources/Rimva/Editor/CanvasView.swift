@@ -110,7 +110,7 @@ final class EditorCanvas: NSView, NSTextViewDelegate {
         pan.y = min(vertical, max(-vertical, pan.y))
         origin = CGPoint(x: (bounds.width - size.width * scale) / 2 + pan.x,
                          y: top + (available.height - size.height * scale) / 2 + pan.y)
-        cropOrigin = session.state.crop?.origin ?? .zero
+        cropOrigin = ImageRenderer.sourceRect(image: image, state: session.state, style: session.style).origin
         imageArea = ImageRenderer.contentRect(image: image, state: session.state, style: session.style)
         context.saveGState()
         context.translateBy(x: origin.x, y: origin.y)
@@ -140,7 +140,7 @@ final class EditorCanvas: NSView, NSTextViewDelegate {
     private func viewRect(_ rect: CGRect) -> CGRect { CGRect(origin: viewPoint(rect.origin), size: CGSize(width: rect.width * scale, height: rect.height * scale)) }
     private var sourceBounds: CGRect {
         guard let image = session.image else { return .zero }
-        return session.state.crop ?? CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        return ImageRenderer.sourceRect(image: image, state: session.state, style: session.style)
     }
     private func clamped(_ p: CGPoint) -> CGPoint {
         CGPoint(x: min(sourceBounds.maxX, max(sourceBounds.minX, p.x)), y: min(sourceBounds.maxY, max(sourceBounds.minY, p.y)))

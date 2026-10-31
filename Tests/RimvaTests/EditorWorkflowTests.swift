@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import QuartzCore
 import ScreenCaptureKit
 import XCTest
 import RimvaCore
@@ -52,7 +53,7 @@ final class EditorWorkflowTests: XCTestCase {
         return try XCTUnwrap(context.makeImage())
     }
 
-    @MainActor func testQuickCaptureSavesWithoutLeavingUnsavedDocument() throws {
+    @MainActor func testQuickCaptureSavesWithoutLeavingUnsavedDocument() async throws {
         let preferences = Preferences.shared
         let originalCopy = preferences.automaticCopy
         let originalSave = preferences.automaticSave
@@ -81,14 +82,20 @@ final class EditorWorkflowTests: XCTestCase {
         for width in [640, 800] {
             let captured = try image(width: width)
             controller.finishCapture(captured)
+            await controller.waitForPendingWork()
             let saved = try XCTUnwrap(preferences.lastSavedURL)
             XCTAssertNotNil(try ImageExporter.read(saved))
             XCTAssertNil(controller.session.image)
             XCTAssertFalse(controller.session.hasUnsavedChanges)
             XCTAssertFalse(window.isVisible)
             controller.showEditor()
-            XCTAssertTrue(controller.session.image === captured, "Reopening must restore the latest original, not its rendered export")
+            for _ in 0..<100 {
+                if controller.session.image != nil { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
             XCTAssertEqual(controller.session.image?.width, width)
+            XCTAssertEqual(controller.session.image?.height, captured.height,
+                           "Reopening must restore the original dimensions before padding and rounding")
             controller.session.releaseImage()
             window.orderOut(nil)
         }
@@ -98,12 +105,96 @@ final class EditorWorkflowTests: XCTestCase {
         let settings = try XCTUnwrap(NSApp.windows.first { $0.title == L("Rimva 设置") && $0.isVisible })
         settings.close()
         controller.finishCapture(try image(), opensEditor: true)
+        await controller.waitForPendingWork()
         XCTAssertNotNil(controller.session.image)
         XCTAssertTrue(window.isVisible)
         controller.session.state.crop = CGRect(x: 10, y: 10, width: 100, height: 80)
         controller.showEditor()
         XCTAssertEqual(controller.session.state.crop, CGRect(x: 10, y: 10, width: 100, height: 80),
                        "Opening an existing editor must keep the current edits")
+    }
+
+    @MainActor func testCaptureCompletionKeepsEditsMadeAfterCaptureStarted() async throws {
+        let preferences = Preferences.shared
+        let copy = preferences.automaticCopy, save = preferences.automaticSave
+        defer { preferences.automaticCopy = copy; preferences.automaticSave = save }
+        preferences.automaticCopy = false; preferences.automaticSave = false
+        let history = makeHistory()
+        let controller = AppController(hotKey: HotKey(registersShortcuts: false), history: history)
+        let original = try image(width: 120, height: 80)
+        controller.session.load(original)
+        let startedAt = controller.session.revision
+        controller.session.checkpoint()
+        controller.session.state.crop = CGRect(x: 4, y: 4, width: 50, height: 50)
+        let edited = controller.session.state
+        controller.finishCapture(try image(width: 400), opensEditor: true, expectedRevision: startedAt)
+        await controller.waitForPendingWork()
+        await history.flush()
+        XCTAssertTrue(controller.session.image === original)
+        XCTAssertEqual(controller.session.state, edited)
+        XCTAssertTrue(controller.session.canUndo)
+        let entry = try XCTUnwrap(history.entries.first)
+        let archived = try await history.image(for: entry)
+        XCTAssertEqual(archived.width, 400, "The new capture must remain available without replacing the edited document")
+        controller.session.releaseImage()
+    }
+
+    @MainActor func testCaptureExportUsesFrozenStyleAndKeepsNewDocument() async throws {
+        let preferences = Preferences.shared
+        let copy = preferences.automaticCopy, save = preferences.automaticSave
+        let open = preferences.opensEditorAfterCapture, lastURL = preferences.lastSavedURL
+        defer {
+            preferences.automaticCopy = copy; preferences.automaticSave = save
+            preferences.opensEditorAfterCapture = open; preferences.lastSavedURL = lastURL
+        }
+        preferences.automaticCopy = false; preferences.automaticSave = true
+        preferences.opensEditorAfterCapture = false
+        var style = preferences.defaultStyle
+        style.enabled = false; style.rounded = false
+        preferences.defaultStyle = style
+        let controller = AppController(hotKey: HotKey(registersShortcuts: false), history: makeHistory())
+        controller.finishCapture(try image(width: 400, height: 100))
+        // A new document arrives before the asynchronous export finishes.
+        let newer = try image(width: 80, height: 60)
+        controller.session.load(newer)
+        controller.session.style.enabled = true
+        controller.session.style.padding = 100
+        await controller.waitForPendingWork()
+        let saved = try ImageExporter.read(XCTUnwrap(preferences.lastSavedURL))
+        XCTAssertEqual(saved.width, 400)
+        XCTAssertEqual(saved.height, 100)
+        XCTAssertTrue(controller.session.image === newer)
+        XCTAssertTrue(controller.session.hasUnsavedChanges)
+        controller.session.releaseImage()
+    }
+
+    @MainActor func testQueuedSavesKeepNewestSnapshotOnDisk() async throws {
+        let controller = AppController(hotKey: HotKey(registersShortcuts: false), history: makeHistory())
+        let folder = try XCTUnwrap(saveFolderFixture)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appendingPathComponent("queued.png")
+        let lastURL = Preferences.shared.lastSavedURL
+        defer { Preferences.shared.lastSavedURL = lastURL }
+        controller.session.load(try image(width: 160, height: 100))
+        controller.session.style.enabled = false
+        controller.session.style.rounded = false
+        controller.session.markSaved(to: url)
+        controller.session.state.crop = CGRect(x: 0, y: 0, width: 100, height: 80)
+        controller.saveImage()
+        controller.session.state.crop = CGRect(x: 0, y: 0, width: 60, height: 40)
+        controller.saveImage()
+        await controller.waitForPendingWork()
+        let output = try ImageExporter.read(url)
+        XCTAssertEqual(output.width, 60)
+        XCTAssertEqual(output.height, 40)
+        XCTAssertFalse(controller.session.hasUnsavedChanges)
+        controller.session.state.crop = CGRect(x: 0, y: 0, width: 50, height: 30)
+        controller.saveImage()
+        controller.session.state.crop = CGRect(x: 0, y: 0, width: 20, height: 10)
+        await controller.waitForPendingWork()
+        XCTAssertEqual(try ImageExporter.read(url).width, 50)
+        XCTAssertTrue(controller.session.hasUnsavedChanges, "Edits made after the save request must remain unsaved")
+        controller.session.releaseImage()
     }
 
     @MainActor func testLoginLaunchDetectionKeepsManualLaunchDistinct() {
@@ -158,6 +249,7 @@ final class EditorWorkflowTests: XCTestCase {
         XCTAssertTrue(controller.session.historyShown)
         controller.copyCapture(second)
         controller.copyImage()
+        await controller.waitForPendingWork()
         let newerCopy = try XCTUnwrap(board.data(forType: .png))
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(board.data(forType: .png), newerCopy, "A pending history copy must not replace a newer editor copy")
@@ -183,11 +275,12 @@ final class EditorWorkflowTests: XCTestCase {
         XCTAssertEqual(controller.session.state.crop?.width, 30, "Opening the current history item keeps its edits")
     }
 
-    @MainActor func testAutomaticCopyKeepsFeedbackVisibleAfterQuickCaptureReleasesTheImage() throws {
+    @MainActor func testAutomaticCopyKeepsFeedbackVisibleAfterQuickCaptureReleasesTheImage() async throws {
         let preferences = Preferences.shared
         let originalCopy = preferences.automaticCopy
         let originalSave = preferences.automaticSave
         let originalOpen = preferences.opensEditorAfterCapture
+        let originalURL = preferences.lastSavedURL
         let pasteboard = NSPasteboard.general
         let items: [NSPasteboardItem] = pasteboard.pasteboardItems?.map { item in
             let saved = NSPasteboardItem()
@@ -200,17 +293,22 @@ final class EditorWorkflowTests: XCTestCase {
             preferences.automaticCopy = originalCopy
             preferences.automaticSave = originalSave
             preferences.opensEditorAfterCapture = originalOpen
+            preferences.lastSavedURL = originalURL
             pasteboard.clearContents()
             if !items.isEmpty { pasteboard.writeObjects(items) }
         }
         preferences.automaticCopy = true
-        preferences.automaticSave = false
+        preferences.automaticSave = true
         preferences.opensEditorAfterCapture = false
         let controller = AppController(hotKey: HotKey(registersShortcuts: false), history: makeHistory())
         let captured = try image(width: 411, height: 291)
         controller.finishCapture(captured)
+        await controller.waitForPendingWork()
         XCTAssertNil(controller.session.image)
         XCTAssertNotNil(pasteboard.data(forType: .png))
+        let saved = try XCTUnwrap(preferences.lastSavedURL)
+        XCTAssertEqual(try Data(contentsOf: saved), pasteboard.data(forType: .png),
+                       "Automatic copy and save must use the same rendered PNG")
         let feedback = try XCTUnwrap(NSApp.windows.first { $0.title == L("已复制") && $0.isVisible })
         XCTAssertFalse(feedback.ignoresMouseEvents, "The Edit action must accept clicks")
         XCTAssertFalse(feedback.isKeyWindow)
@@ -218,8 +316,66 @@ final class EditorWorkflowTests: XCTestCase {
         pasteboard.setString("New clipboard content", forType: .string)
         controller.showEditor()
         defer { NSApp.windows.first { $0.title == "Rimva" && $0.isVisible }?.close() }
-        XCTAssertTrue(controller.session.image === captured, "Reopening must not depend on the clipboard")
+        for _ in 0..<100 {
+            if controller.session.image != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(controller.session.image?.width, captured.width, "Reopening must not depend on the clipboard")
+        XCTAssertEqual(controller.session.image?.height, captured.height)
         XCTAssertFalse(feedback.isVisible)
+    }
+
+    @MainActor func testArchivedQuickCaptureReleasesPixelsAndReopensAtTheSameWindowSize() async throws {
+        let preferences = Preferences.shared
+        let originalCopy = preferences.automaticCopy
+        let originalSave = preferences.automaticSave
+        let originalOpen = preferences.opensEditorAfterCapture
+        let originalURL = preferences.lastSavedURL
+        defer {
+            preferences.automaticCopy = originalCopy
+            preferences.automaticSave = originalSave
+            preferences.opensEditorAfterCapture = originalOpen
+            preferences.lastSavedURL = originalURL
+        }
+        preferences.automaticCopy = false
+        preferences.automaticSave = true
+        preferences.opensEditorAfterCapture = false
+        let history = makeHistory()
+        let controller = AppController(hotKey: HotKey(registersShortcuts: false), history: history)
+        weak var retainedOriginal: CGImage?
+        var original: CGImage? = try image(width: 1800, height: 1200)
+        retainedOriginal = original
+        controller.finishCapture(try XCTUnwrap(original))
+        await controller.waitForPendingWork()
+        original = nil
+        await history.flush()
+        for _ in 0..<100 {
+            if retainedOriginal == nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(retainedOriginal, "An archived quick capture and its feedback must release the original pixels")
+        controller.showEditor()
+        for _ in 0..<100 {
+            if controller.session.image != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(controller.session.image?.width, 1800)
+        XCTAssertEqual(controller.session.image?.height, 1200)
+        let editor = try XCTUnwrap(NSApp.windows.first { $0.title == "Rimva" && $0.isVisible })
+        editor.setContentSize(CGSize(width: 900, height: 560))
+        let frame = editor.frame
+        editor.close()
+        XCTAssertNil(editor.contentView, "Closing must release the SwiftUI tree and its previews")
+        XCTAssertNil(controller.session.image)
+        let closedFrame = editor.frame
+        controller.showEditor()
+        XCTAssertEqual(editor.frame, frame, "Frame immediately after closing: \(closedFrame)")
+        XCTAssertNotNil(editor.contentView)
+        // Closing while disk restoration is pending must cancel it too.
+        editor.close()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertNil(controller.session.image)
+        XCTAssertNil(editor.contentView)
     }
 
     @MainActor func testCaptureLauncherPreservesKeyWindowAndDispatchesScopedShortcuts() async throws {
@@ -745,7 +901,7 @@ final class EditorWorkflowTests: XCTestCase {
         context.fill(CGRect(x: 3, y: 4, width: 28, height: 18))
         context.setFillColor(NSColor.blue.cgColor)
         context.fill(CGRect(x: 7, y: 8, width: 20, height: 10))
-        let result = try NativeWindowCapture.trimTransparentBorder(try XCTUnwrap(context.makeImage()))
+        let result = try NativeWindowCapture.trimTransparentBorder(try XCTUnwrap(context.makeImage())).image
         XCTAssertEqual(result.width, 28)
         XCTAssertEqual(result.height, 18)
         // The faintest native shadow is kept, rather than thresholded or rounded away.
@@ -767,12 +923,57 @@ final class EditorWorkflowTests: XCTestCase {
                                          bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue
                                              | CGBitmapInfo.byteOrder32Big.rawValue),
                                          provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
-        let result = try NativeWindowCapture.trimTransparentBorder(image)
+        let result = try NativeWindowCapture.trimTransparentBorder(image).image
         XCTAssertEqual(result.width, 7)
         XCTAssertEqual(result.height, 12)
         let bitmap = NSBitmapImageRep(cgImage: result)
         XCTAssertGreaterThan(try XCTUnwrap(bitmap.colorAt(x: 0, y: 0)).redComponent, 0.99)
         XCTAssertGreaterThan(try XCTUnwrap(bitmap.colorAt(x: 6, y: 11)).blueComponent, 0.99)
+    }
+
+    @MainActor func testConfirmingAnUnchangedWindowCropPreservesItsNativeBounds() throws {
+        let session = EditorSession()
+        let body = CGRect(x: 12, y: 8, width: 60, height: 40)
+        session.load(try image(width: 100, height: 80), windowBounds: body)
+        session.style.enabled = true
+        let state = session.state
+        session.selectTool(.crop)
+        XCTAssertEqual(session.pendingCrop, body)
+        session.applyCrop()
+        XCTAssertEqual(session.state, state)
+        XCTAssertNil(session.state.crop)
+        XCTAssertEqual(session.tool, .select)
+    }
+
+    func testNativeWindowBoundsSeparateTheBodyFromAsymmetricShadows() throws {
+        for alpha: UInt8 in [16, 128, 255] {
+            let width = 80, height = 80
+            var pixels = [UInt8](repeating: 0, count: width * height * 4)
+            for y in 2..<62 {
+                for x in 4..<60 { pixels[(y * width + x) * 4 + 3] = 1 }
+            }
+            for y in 8..<38 {
+                for x in 12..<52 {
+                    pixels[(y * width + x) * 4] = alpha
+                    pixels[(y * width + x) * 4 + 3] = alpha
+                }
+            }
+            for y in 13..<33 {
+                for x in 18..<46 {
+                    pixels[(y * width + x) * 4] = 255
+                    pixels[(y * width + x) * 4 + 3] = 255
+                }
+            }
+            let provider = try XCTUnwrap(CGDataProvider(data: Data(pixels) as CFData))
+            let source = try XCTUnwrap(CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                              bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                              bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                                              provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+            let result = try NativeWindowCapture.trimTransparentBorder(source, windowSize: CGSize(width: 40, height: 30))
+            XCTAssertEqual(result.image.width, 56)
+            XCTAssertEqual(result.image.height, 60)
+            XCTAssertEqual(result.windowBounds, CGRect(x: 8, y: 6, width: 40, height: 30))
+        }
     }
 
     @MainActor func testNativeWindowCaptureKeepsTransparencyAndReadsTheLiveWindow() async throws {
@@ -794,7 +995,9 @@ final class EditorWorkflowTests: XCTestCase {
         // Let WindowServer publish the newly created test surface before asking it for pixels.
         try await Task.sleep(for: .milliseconds(100))
         let id = CGWindowID(window.windowNumber)
-        let first = try await NativeWindowCapture.image(of: id, includesCursor: false)
+        let captured = try await NativeWindowCapture.capture(of: id, includesCursor: false)
+        let first = captured.image
+        XCTAssertNotNil(captured.windowBounds)
         let firstBitmap = NSBitmapImageRep(cgImage: first)
         // ScreenCaptureKit retains the display profile; compare colors in the fixture's sRGB space.
         let red = try XCTUnwrap(firstBitmap.colorAt(x: first.width / 2, y: first.height / 2)?.usingColorSpace(.sRGB))
@@ -806,7 +1009,7 @@ final class EditorWorkflowTests: XCTestCase {
         box.fillColor = NSColor(srgbRed: 0, green: 1, blue: 0, alpha: 1)
         box.needsDisplay = true
         window.displayIfNeeded()
-        let second = try await NativeWindowCapture.image(of: id, includesCursor: false)
+        let second = try await NativeWindowCapture.capture(of: id, includesCursor: false).image
         let bitmap = NSBitmapImageRep(cgImage: second)
         let green = try XCTUnwrap(bitmap.colorAt(x: second.width / 2, y: second.height / 2)?.usingColorSpace(.sRGB))
         XCTAssertGreaterThan(green.greenComponent, 0.8)
@@ -866,6 +1069,125 @@ final class EditorWorkflowTests: XCTestCase {
                                                 isARepeat: false, keyCode: 124))
         view.keyDown(with: right)
         XCTAssertEqual(view.selectedRect, view.bounds)
+    }
+
+    @MainActor func testCaptureBackdropPreservesQuadrantsAndRetinaSelectionAlignment() throws {
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
+        let source = try XCTUnwrap(CGContext(data: nil, width: 800, height: 600, bitsPerComponent: 8,
+                                           bytesPerRow: 0, space: space,
+                                           bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        for (x, y, red, green, blue) in [(0, 0, 1.0, 0.0, 0.0), (400, 0, 0.0, 1.0, 0.0),
+                                       (0, 300, 0.0, 0.0, 1.0), (400, 300, 1.0, 1.0, 0.0)] {
+            source.setFillColor(red: red, green: green, blue: blue, alpha: 1)
+            source.fill(CGRect(x: x, y: y, width: 400, height: 300))
+        }
+        let original = try XCTUnwrap(source.makeImage())
+        let view = CaptureSelectionView(image: original, size: CGSize(width: 400, height: 300), windowRects: [])
+        let content = view.makeContentView()
+        let window = NSWindow(contentRect: content.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = content
+        defer { window.close() }
+        view.isFullScreenMode = true
+
+        let backdrop = try XCTUnwrap(content.subviews.first)
+        backdrop.layer?.displayIfNeeded()
+        let contents = try XCTUnwrap(backdrop.layer?.contents)
+        XCTAssertEqual(CFGetTypeID(contents as CFTypeRef), CGImage.typeID)
+        let displayedSource = contents as! CGImage
+        XCTAssertTrue(displayedSource === original, "The backdrop must preserve the original pixels and color profile")
+        XCTAssertEqual(displayedSource.colorSpace?.name, space.name)
+        XCTAssertEqual(displayedSource.width, 800)
+        XCTAssertEqual(displayedSource.height, 600)
+
+        let context = try XCTUnwrap(CGContext(data: nil, width: 800, height: 600, bitsPerComponent: 8,
+                                             bytesPerRow: 0, space: space,
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.scaleBy(x: 2, y: 2)
+        func overlay() throws -> NSBitmapImageRep {
+            content.layoutSubtreeIfNeeded()
+            // Render the actual overlay through AppKit; native layer composition is checked in the app.
+            view.displayIgnoringOpacity(view.bounds, in: NSGraphicsContext(cgContext: context, flipped: false))
+            return NSBitmapImageRep(cgImage: try XCTUnwrap(context.makeImage()))
+        }
+        func alpha(_ bitmap: NSBitmapImageRep, _ x: Int, _ y: Int) throws -> CGFloat {
+            try XCTUnwrap(bitmap.colorAt(x: x, y: y)).alphaComponent
+        }
+        let full = try overlay()
+        for (x, y) in [(80, 120), (720, 120), (80, 480), (720, 480)] {
+            XCTAssertEqual(try alpha(full, x, y), 0, accuracy: 1.0 / 255)
+        }
+        view.isFullScreenMode = false
+        for (type, point) in [(NSEvent.EventType.leftMouseDown, NSPoint(x: 120, y: 100)),
+                              (.leftMouseDragged, NSPoint(x: 280, y: 200)),
+                              (.leftMouseUp, NSPoint(x: 280, y: 200))] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: view.convert(point, to: nil),
+                                                       modifierFlags: [], timestamp: 0,
+                                                       windowNumber: window.windowNumber, context: nil,
+                                                       eventNumber: 0, clickCount: 1, pressure: 1))
+            switch type {
+            case .leftMouseDown: view.mouseDown(with: event)
+            case .leftMouseDragged: view.mouseDragged(with: event)
+            default: view.mouseUp(with: event)
+            }
+        }
+        XCTAssertEqual(view.selectedRect, NSRect(x: 120, y: 100, width: 160, height: 100))
+        let selected = try XCTUnwrap(view.selectedImage())
+        XCTAssertEqual(selected.width, 320)
+        XCTAssertEqual(selected.height, 200)
+        let selectedPixels = NSBitmapImageRep(cgImage: selected)
+        let expectedCrop = NSBitmapImageRep(cgImage: try XCTUnwrap(original.cropping(to:
+            CGRect(x: 240, y: 200, width: 320, height: 200))))
+        // Four quadrants check the crop origin as well as its orientation and Retina scale.
+        for (x, y) in [(20, 20), (300, 20), (20, 180), (300, 180)] {
+            let actual = try XCTUnwrap(selectedPixels.colorAt(x: x, y: y)?.usingColorSpace(.displayP3))
+            let expected = try XCTUnwrap(expectedCrop.colorAt(x: x, y: y)?.usingColorSpace(.displayP3))
+            XCTAssertEqual(actual.redComponent, expected.redComponent, accuracy: 2.0 / 255)
+            XCTAssertEqual(actual.greenComponent, expected.greenComponent, accuracy: 2.0 / 255)
+            XCTAssertEqual(actual.blueComponent, expected.blueComponent, accuracy: 2.0 / 255)
+            XCTAssertEqual(actual.alphaComponent, expected.alphaComponent, accuracy: 1.0 / 255)
+        }
+        let clipped = try overlay()
+        XCTAssertEqual(try alpha(clipped, 300, 240), 0, accuracy: 1.0 / 255)
+        XCTAssertEqual(try alpha(clipped, 500, 360), 0, accuracy: 1.0 / 255)
+        XCTAssertEqual(try alpha(clipped, 80, 120), 0.38, accuracy: 1.0 / 255)
+        // Reusing the overlay after expanding the selection must remove the old dimming.
+        view.isFullScreenMode = true
+        let restored = try overlay()
+        for (x, y) in [(80, 120), (720, 120), (80, 480), (720, 480)] {
+            XCTAssertEqual(try alpha(restored, x, y), 0, accuracy: 1.0 / 255)
+        }
+    }
+
+    @MainActor func testRegionCaptureOwnsOnlyItsPixelsAndPreservesOrientationAndAlpha() throws {
+        let context = try XCTUnwrap(CGContext(data: nil, width: 1600, height: 1000, bitsPerComponent: 8,
+                                            bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 0.5))
+        context.fill(CGRect(x: 0, y: 0, width: 1600, height: 500))
+        context.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 500, width: 1600, height: 500))
+        let original = try XCTUnwrap(context.makeImage())
+        let view = CaptureSelectionView(image: original, size: CGSize(width: 1600, height: 1000),
+                                        windowRects: [CGRect(x: 20, y: 400, width: 120, height: 200)])
+        view.isWindowMode = true
+        view.updateWindowSelection(at: CGPoint(x: 40, y: 420))
+        view.isWindowMode = false
+        let selected = try XCTUnwrap(view.selectedImage())
+        let reference = try XCTUnwrap(original.cropping(to: CGRect(x: 20, y: 400, width: 120, height: 200)))
+        XCTAssertEqual(selected.width, 120)
+        XCTAssertEqual(selected.height, 200)
+        XCTAssertLessThan(selected.bytesPerRow * selected.height, original.bytesPerRow * original.height / 10,
+                          "A small selection must not retain the full-screen stride or backing")
+        let actual = NSBitmapImageRep(cgImage: selected)
+        let expected = NSBitmapImageRep(cgImage: reference)
+        for y in [0, 199] {
+            let a = try XCTUnwrap(actual.colorAt(x: 40, y: y)?.usingColorSpace(.sRGB))
+            let b = try XCTUnwrap(expected.colorAt(x: 40, y: y)?.usingColorSpace(.sRGB))
+            XCTAssertEqual(a.redComponent, b.redComponent, accuracy: 1.0 / 255)
+            XCTAssertEqual(a.blueComponent, b.blueComponent, accuracy: 1.0 / 255)
+            XCTAssertEqual(a.alphaComponent, b.alphaComponent, accuracy: 1.0 / 255)
+        }
     }
 
     @MainActor func testCaptureToolbarAvoidsNotchDockAndScreenEdges() {

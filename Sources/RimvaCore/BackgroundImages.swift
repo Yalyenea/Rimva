@@ -4,6 +4,7 @@ import ImageIO
 
 /// Shared decoding keeps gallery thumbnails and repeated editor redraws off full-size image data.
 public enum BackgroundImages {
+    private static let decodedCacheBudget = 32 * 1_024 * 1_024
     private final class CachedImage {
         let image: CGImage
         init(_ image: CGImage) { self.image = image }
@@ -23,10 +24,15 @@ public enum BackgroundImages {
 
     private static let cache: NSCache<NSString, CachedImage> = {
         let cache = NSCache<NSString, CachedImage>()
-        cache.totalCostLimit = 128 * 1_024 * 1_024
+        cache.totalCostLimit = decodedCacheBudget
         cache.countLimit = 128
         return cache
     }()
+
+    /// Hidden windows should release decoded backgrounds rather than retain their export-sized pixels.
+    public static func clearDecodedCache() {
+        cache.removeAllObjects()
+    }
 
     public static func thumbnail(url: URL, maxPixelSize: Int = 320) -> CGImage? {
         try? decoded(url: url, maximum: max(1, min(maxPixelSize, 8_192)))
@@ -81,7 +87,11 @@ public enum BackgroundImages {
             kCGImageSourceShouldCacheImmediately: true
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { throw failure }
-        cache.setObject(CachedImage(image), forKey: key, cost: image.bytesPerRow * image.height)
+        let cost = image.bytesPerRow * image.height
+        // A one-off export may exceed the entire preview budget; do not retain it after rendering.
+        if cost <= decodedCacheBudget {
+            cache.setObject(CachedImage(image), forKey: key, cost: cost)
+        }
         return image
     }
 }

@@ -32,6 +32,7 @@ public enum ImageRenderer {
         var crop: CGRect
         var content: CGRect
         var size: CGSize
+        var window: CGRect?
     }
 
     private struct Shadow {
@@ -48,6 +49,10 @@ public enum ImageRenderer {
     /// The editor uses this same inset to map pointer positions back to source pixels.
     public static func contentRect(image: CGImage, state: EditState, style: BackgroundStyle) -> CGRect {
         (try? layout(image: image, state: state, style: style).content) ?? .zero
+    }
+
+    public static func sourceRect(image: CGImage, state: EditState, style: BackgroundStyle) -> CGRect {
+        (try? layout(image: image, state: state, style: style).crop) ?? .zero
     }
 
     public static func annotationFont(size: Double) -> NSFont {
@@ -122,27 +127,28 @@ public enum ImageRenderer {
         }
 
         // Rounding clips the image itself, including transparent exports without a background.
+        let frame = layout.window ?? layout.content
         let radius = style.rounded
-            ? min(CGFloat(style.radius), min(layout.content.width, layout.content.height) / 2)
+            ? min(CGFloat(style.radius), min(frame.width, frame.height) / 2)
             : 0
-        let outline = CGPath(roundedRect: layout.content, cornerWidth: radius, cornerHeight: radius, transform: nil)
-        if style.enabled, let shadow = shadow(for: style.shadow) {
+        let outline = CGPath(roundedRect: frame, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        if style.enabled, layout.window == nil, let shadow = shadow(for: style.shadow) {
+            let transform = context.ctm
+            let scale = hypot(transform.a, transform.b)
+            let caster = try shadowImage(image, crop: layout.crop, radius: radius, scale: scale)
             context.saveGState()
-            // Keep the shadow caster outside the content, so transparent PNGs reveal the background.
+            // Preserve the source's native shadow and translucency inside its canvas.
+            // Only the added shadow extends beyond it; transparent margins cast nothing.
             context.addRect(CGRect(origin: .zero, size: layout.size))
             context.addPath(outline)
             context.clip(using: .evenOdd)
             // Shadows use base-space values, so scale their metrics with the preview transform.
-            let transform = context.ctm
-            let scale = hypot(transform.a, transform.b)
             context.setShadow(
                 offset: CGSize(width: transform.c * shadow.offset, height: transform.d * shadow.offset),
                 blur: shadow.blur * scale,
                 color: NSColor.black.withAlphaComponent(shadow.opacity).cgColor
             )
-            context.addPath(outline)
-            context.setFillColor(NSColor.black.cgColor)
-            context.fillPath()
+            drawSource(caster, in: context, rect: layout.content)
             context.restoreGState()
         }
 
@@ -152,23 +158,48 @@ public enum ImageRenderer {
             // Composite the screenshot and annotations once, so overlapping marks
             // share the same opacity and redactions cannot reveal source pixels.
             context.setAlpha(CGFloat(style.contentOpacity))
-            context.beginTransparencyLayer(in: layout.content, auxiliaryInfo: nil)
+            context.beginTransparencyLayer(in: CGRect(origin: .zero, size: layout.size), auxiliaryInfo: nil)
         }
         defer {
             if translucent { context.endTransparencyLayer() }
             context.restoreGState()
         }
-        context.addPath(outline)
-        context.clip()
-        context.translateBy(x: layout.content.minX - layout.crop.minX, y: layout.content.minY - layout.crop.minY)
         let redactions = state.annotations.enumerated().compactMap { index, item -> (Int, CGRect)? in
             item.kind == .redact ? (index, item.rect.integral) : nil
         }
+        if let window = layout.window {
+            // Keep the original shadow in the padding, while rounding only the window itself.
+            context.saveGState()
+            context.addRect(CGRect(origin: .zero, size: layout.size))
+            context.addRect(window)
+            context.clip(using: .evenOdd)
+            context.translateBy(x: layout.content.minX - layout.crop.minX, y: layout.content.minY - layout.crop.minY)
+            drawExcludingRedactions(redactions.map(\.1), crop: layout.crop, in: context) {
+                drawSource(image, in: context)
+            }
+            context.restoreGState()
+        }
+        context.saveGState()
+        context.addPath(outline)
+        context.clip()
+        context.translateBy(x: layout.content.minX - layout.crop.minX, y: layout.content.minY - layout.crop.minY)
         // Excluding covered pixels before drawing prevents source colors surviving repeated
         // antialiasing at rounded edges, without allocating a full-size preview bitmap.
         drawExcludingRedactions(redactions.map(\.1), crop: layout.crop, in: context) {
             drawSource(image, in: context)
         }
+        context.restoreGState()
+        if let window = layout.window, !style.enabled {
+            // With no background, the original transparent margins remain editable too.
+            context.addRect(layout.content)
+            context.addRect(window)
+            context.addPath(outline)
+            context.clip(using: .evenOdd)
+        } else {
+            context.addPath(outline)
+            context.clip()
+        }
+        context.translateBy(x: layout.content.minX - layout.crop.minX, y: layout.content.minY - layout.crop.minY)
         for (index, annotation) in state.annotations.enumerated() {
             let laterRedactions = redactions.compactMap { $0.0 > index ? $0.1 : nil }
             try drawExcludingRedactions(laterRedactions, crop: layout.crop, in: context) {
@@ -183,6 +214,12 @@ public enum ImageRenderer {
         }
         let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
         var crop = bounds
+        let window = state.crop == nil ? state.windowBounds : nil
+        if let window {
+            guard window.isFinite, window.width > 0, window.height > 0,
+                  bounds.contains(window) else { throw ImageRenderingError.invalidCrop }
+            if style.enabled { crop = window }
+        }
         if let requested = state.crop {
             guard requested.isFinite, requested.width > 0, requested.height > 0 else {
                 throw ImageRenderingError.invalidCrop
@@ -207,7 +244,8 @@ public enum ImageRenderer {
               size.width > 0, size.height > 0,
               size.width <= 32_768, size.height <= 32_768,
               size.width * size.height <= 100_000_000 else { throw ImageRenderingError.imageTooLarge }
-        return Layout(crop: crop, content: CGRect(origin: CGPoint(x: padding, y: padding), size: crop.size), size: size)
+        return Layout(crop: crop, content: CGRect(origin: CGPoint(x: padding, y: padding), size: crop.size),
+                      size: size, window: window?.offsetBy(dx: padding - crop.minX, dy: padding - crop.minY))
     }
 
     private static func shadow(for style: ShadowStyle) -> Shadow? {
@@ -235,7 +273,7 @@ public enum ImageRenderer {
             url = style.preset.imageURL
         }
         // Gallery, preview, and export use the same asset and centered aspect fill.
-        let image = try BackgroundImages.image(url: url, targetSize: size)
+        let image = try backgroundImage(url: url, size: size, in: context)
         let scale = max(size.width / CGFloat(image.width), size.height / CGFloat(image.height))
         let width = CGFloat(image.width) * scale
         let height = CGFloat(image.height) * scale
@@ -246,12 +284,45 @@ public enum ImageRenderer {
         drawSource(image, in: context)
     }
 
-    private static func drawSource(_ image: CGImage, in context: CGContext) {
+    static func backgroundImage(url: URL, size: CGSize, in context: CGContext) throws -> CGImage {
+        let transform = context.ctm
+        // Decode for the actual device pixels, including Retina backing and preview zoom.
+        // The logical drawing size stays unchanged; export contexts keep their original resolution.
+        let target = CGSize(width: size.width * hypot(transform.a, transform.b),
+                            height: size.height * hypot(transform.c, transform.d))
+        return try BackgroundImages.image(url: url, targetSize: target)
+    }
+
+    private static func shadowImage(_ image: CGImage, crop: CGRect, radius: CGFloat, scale: CGFloat) throws -> CGImage {
+        guard let cropped = image.cropping(to: crop) else { throw ImageRenderingError.invalidCrop }
+        guard radius > 0 else { return cropped }
+        // Rasterize only the rounded caster, at preview resolution when zoomed out.
+        // Its alpha must match the visible crop rather than an opaque bounding box.
+        let width = max(1, Int(ceil(crop.width * min(1, scale))))
+        let height = max(1, Int(ceil(crop.height * min(1, scale))))
+        guard let context = CGContext(data: nil, width: width, height: height,
+                                      bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw ImageRenderingError.allocationFailed
+        }
+        context.translateBy(x: 0, y: CGFloat(height))
+        context.scaleBy(x: CGFloat(width) / crop.width, y: -CGFloat(height) / crop.height)
+        let rect = CGRect(origin: .zero, size: crop.size)
+        context.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
+        context.clip()
+        drawSource(cropped, in: context)
+        guard let result = context.makeImage() else { throw ImageRenderingError.allocationFailed }
+        return result
+    }
+
+    private static func drawSource(_ image: CGImage, in context: CGContext, rect: CGRect? = nil) {
+        let rect = rect ?? CGRect(x: 0, y: 0, width: image.width, height: image.height)
         context.saveGState()
         // CGImage drawing is bottom-up even inside a flipped user coordinate system.
-        context.translateBy(x: 0, y: CGFloat(image.height))
+        context.translateBy(x: rect.minX, y: rect.maxY)
         context.scaleBy(x: 1, y: -1)
-        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        context.draw(image, in: CGRect(origin: .zero, size: rect.size))
         context.restoreGState()
     }
 

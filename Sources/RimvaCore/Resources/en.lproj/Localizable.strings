@@ -184,6 +184,7 @@
 "截图尺寸发生变化，请重新开始长截图。" = "The capture size changed. Start scroll capture again.";
 "长截图已达到尺寸上限，请缩小选区。" = "The capture is too large. Choose a smaller area.";
 "无法生成长截图，内存可能不足。" = "Couldn't create the scroll capture. There may not be enough memory.";
+"无法读取画面，请重新开始长截图。" = "Couldn't read the frame. Start scroll capture again.";
 "显示器已断开，请重新开始长截屏。" = "The display disconnected. Start scroll capture again.";
 "完成" = "Done";
 "保留已拼部分" = "Keep captured";
@@ -257,3 +258,15 @@
 "截图后打开编辑器" = "Open editor after capture";
 "关闭后，自动复制或保存成功便返回原应用。" = "When off, return to your app after automatic copy or save succeeds.";
 "在编辑器中打开" = "Open in Editor";
+"长截屏选区。单击选择窗口或拖动框选，回车开始，Escape 取消。" = "Scroll capture area. Click a window or drag an area, Return to start, Escape to cancel.";
+"完整预览" = "Full preview";
+"正在开始长截屏…" = "Starting capture…";
+"完整拼接图，%d × %d 像素" = "Full capture, %d by %d pixels";
+"未接上新内容" = "New content not matched";
+"正在定位拼接位置…" = "Finding overlap…";
+"正在滚动并拼接…" = "Scrolling and stitching…";
+"已拼接，可继续滚动" = "Stitched. Keep scrolling";
+"向下滚动开始拼接" = "Scroll down to stitch";
+"向上回滚少许以接回内容，或重新框选正文。" = "Scroll back a little to reconnect, or reselect the content.";
+"完成后可继续截取下一段。" = "Finish this capture, then start the next section.";
+"已截取首屏，滚动后将在这里显示完整长图。" = "First screen captured. Scroll to build the full image here.";

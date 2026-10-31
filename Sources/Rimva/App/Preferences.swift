@@ -97,7 +97,7 @@ final class Preferences: ObservableObject {
             .merge(with: NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification))
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.refreshSystemLanguage() }
-        refreshSystemStatus()
+        // Login and capture access are queried when Settings is shown, not at quiet launch.
     }
 
     private func notifyThemeChanged() {

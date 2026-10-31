@@ -235,10 +235,77 @@ final class ImageRendererTests: XCTestCase {
 
     func testTransparentImageDoesNotRevealBlackShadowCaster() throws {
         let source = try fixture(width: 20, height: 20) { _, _ in [0, 0, 0, 0] }
-        let style = BackgroundStyle(customHex: "#FFFFFF", padding: 0, rounded: false, shadow: .light)
+        let style = BackgroundStyle(customHex: "#FFFFFF", padding: 40, rounded: false, shadow: .light)
         let content = ImageRenderer.contentRect(image: source, state: EditState(), style: style)
         let output = try ImageRenderer.render(image: source, state: EditState(), style: style)
         XCTAssertEqual(pixel(output, x: Int(content.midX), y: Int(content.midY)), [255, 255, 255, 255])
+        XCTAssertEqual(pixel(output, x: Int(content.minX) - 2, y: Int(content.midY)), [255, 255, 255, 255])
+        XCTAssertEqual(pixel(output, x: Int(content.midX), y: Int(content.maxY) + 2), [255, 255, 255, 255])
+    }
+
+    func testShadowUsesVisiblePixelsInsteadOfTransparentWindowCanvas() throws {
+        // A window's native shadow leaves transparent margins around its actual surface.
+        let source = try fixture(width: 300, height: 300) { x, y in
+            x < 100 && (30..<110).contains(y) ? [255, 0, 0, 255] : [0, 0, 0, 0]
+        }
+        for (radius, opacity) in [(0.0, 1.0), (16.0, 1.0), (16.0, 0.5)] {
+            let style = BackgroundStyle(customHex: "#FFFFFF", padding: 60, rounded: radius > 0,
+                                        radius: radius, shadow: .standard, contentOpacity: opacity)
+            let output = try ImageRenderer.render(image: source, state: EditState(), style: style)
+            XCTAssertLessThan(pixel(output, x: 58, y: 130)[0], 250, "Visible pixels still cast a shadow")
+            XCTAssertEqual(pixel(output, x: 58, y: 300), [255, 255, 255, 255],
+                           "Transparent margins must not cast a rectangular shadow")
+            XCTAssertEqual(pixel(output, x: 210, y: 362), [255, 255, 255, 255])
+        }
+    }
+
+    func testCroppedRoundedShadowMatchesAnAlreadyCroppedImage() throws {
+        let source = try fixture(width: 160, height: 120) { x, y in
+            x < 90 && y < 70 ? [255, 0, 0, 255] : [0, 0, 0, 0]
+        }
+        let crop = CGRect(x: 20, y: 30, width: 120, height: 80)
+        let style = BackgroundStyle(customHex: "#FFFFFF", padding: 40, radius: 24, shadow: .standard)
+        let actual = try ImageRenderer.render(image: source, state: EditState(crop: crop), style: style)
+        let expected = try ImageRenderer.render(image: XCTUnwrap(source.cropping(to: crop)),
+                                                state: EditState(), style: style)
+        XCTAssertEqual(actual.dataProvider?.data as Data?, expected.dataProvider?.data as Data?)
+    }
+
+    func testWindowBodyControlsPaddingAndCornersWhileNativeShadowIsRetained() throws {
+        let source = try fixture(width: 100, height: 100) { x, y in
+            if (20..<80).contains(x), (10..<60).contains(y) { return [255, 0, 0, 255] }
+            if (10..<90).contains(x), (5..<85).contains(y) { return [0, 0, 0, 32] }
+            return [0, 0, 0, 0]
+        }
+        let body = CGRect(x: 20, y: 10, width: 60, height: 50)
+        let state = EditState(windowBounds: body)
+        var style = BackgroundStyle(customHex: "#FFFFFF", padding: 12, radius: 16, shadow: .standard)
+        let output = try ImageRenderer.render(image: source, state: state, style: style)
+        XCTAssertEqual(output.width, 84)
+        XCTAssertEqual(output.height, 74)
+        XCTAssertEqual(ImageRenderer.sourceRect(image: source, state: state, style: style), body)
+        XCTAssertEqual(ImageRenderer.contentRect(image: source, state: state, style: style),
+                       CGRect(x: 12, y: 12, width: 60, height: 50))
+        XCTAssertEqual(pixel(output, x: 12, y: 12), [255, 255, 255, 255], "Round the actual window corner")
+        XCTAssertEqual(pixel(output, x: 42, y: 68), [223, 223, 223, 255], "Retain the original shadow in the padding")
+        XCTAssertEqual(pixel(output, x: 42, y: 30), [255, 0, 0, 255])
+        style.enabled = false
+        style.rounded = false
+        let original = try ImageRenderer.render(image: source, state: state, style: style)
+        XCTAssertEqual(original.width, 100)
+        XCTAssertEqual(original.height, 100)
+        XCTAssertEqual(pixel(original, x: 50, y: 75), [0, 0, 0, 32])
+    }
+
+    func testOriginalWindowAnnotationsCanCoverItsShadowAndTransparentMargins() throws {
+        let source = try fixture(width: 100, height: 100) { _, _ in [0, 0, 0, 32] }
+        let mark = Annotation(kind: .redact, start: CGPoint(x: 5, y: 70), end: CGPoint(x: 30, y: 90), colorHex: "#00FF00")
+        let state = EditState(annotations: [mark], windowBounds: CGRect(x: 20, y: 10, width: 60, height: 50))
+        let style = BackgroundStyle(enabled: false, rounded: true, radius: 16)
+        let output = try ImageRenderer.render(image: source, state: state, style: style)
+        XCTAssertEqual(pixel(output, x: 10, y: 80), [0, 255, 0, 255])
+        XCTAssertEqual(pixel(output, x: 40, y: 80), [0, 0, 0, 32])
+        XCTAssertEqual(pixel(output, x: 20, y: 10), [0, 0, 0, 0])
     }
 
     func testRedactionDoesNotLeakSourceThroughAntialiasedRoundedEdge() throws {

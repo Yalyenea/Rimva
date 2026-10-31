@@ -1,4 +1,6 @@
+import Accelerate
 import CoreGraphics
+import CoreVideo
 import Foundation
 
 public enum ScrollingAppendResult: Equatable {
@@ -13,6 +15,7 @@ public enum ScrollingStitchingError: LocalizedError {
     case mismatchedDimensions
     case imageTooLarge
     case allocationFailed
+    case invalidPixelBuffer
 
     public var errorDescription: String? {
         switch self {
@@ -20,11 +23,12 @@ public enum ScrollingStitchingError: LocalizedError {
         case .mismatchedDimensions: L("截图尺寸发生变化，请重新开始长截图。")
         case .imageTooLarge: L("长截图已达到尺寸上限，请缩小选区。")
         case .allocationFailed: L("无法生成长截图，内存可能不足。")
+        case .invalidPixelBuffer: L("无法读取画面，请重新开始长截图。")
         }
     }
 }
 
-/// Accepts stationary frames from a manually scrolled, fixed-size capture region.
+/// Joins complete frames from a manually scrolled, fixed-size capture region.
 public struct ScrollingStitcher {
     public let width: Int
     public private(set) var height: Int
@@ -40,22 +44,43 @@ public struct ScrollingStitcher {
 
     public init(first: CGImage) throws {
         try Self.validate(first)
-        let raster = try Raster(first)
-        width = first.width
-        height = first.height
+        self.init(raster: try Raster(first))
+    }
+
+    /// The capture stream must provide sRGB, premultiplied 32BGRA pixels.
+    public init(firstPixelBuffer: CVPixelBuffer) throws {
+        self.init(raster: try Raster(firstPixelBuffer))
+    }
+
+    private init(raster: Raster) {
+        width = raster.width
+        height = raster.height
         previous = raster
-        strips = [Strip(bytes: raster.bytes, height: first.height)]
+        strips = [Strip(bytes: raster.bytes, height: raster.height)]
     }
 
     public mutating func append(_ frame: CGImage) throws -> ScrollingAppendResult {
         guard frame.width == width, frame.height == previous.height else {
             throw ScrollingStitchingError.mismatchedDimensions
         }
-        var next = try Raster(frame)
+        return try append(raster: Raster(frame))
+    }
+
+    /// Copies the locked stream buffer once; no image rendering participates.
+    public mutating func append(pixelBuffer: CVPixelBuffer) throws -> ScrollingAppendResult {
+        guard CVPixelBufferGetWidth(pixelBuffer) == width,
+              CVPixelBufferGetHeight(pixelBuffer) == previous.height else {
+            throw ScrollingStitchingError.mismatchedDimensions
+        }
+        return try append(raster: Raster(pixelBuffer))
+    }
+
+    private mutating func append(raster: Raster) throws -> ScrollingAppendResult {
+        var next = raster
         if Self.equivalent(previous, next) { return .unchanged }
         guard height < Self.maximumHeight, height < Self.maximumPixels / width else { return .limitReached }
-        // Stable-frame polling needs no search summaries. Build them only for
-        // overlap detection, then retain the accepted frame's summary.
+        // Static frames need no search summaries. Build them only for overlap
+        // detection, then retain the accepted frame's summary.
         previous.prepareSamples()
         next.prepareSamples()
         guard let match = Self.overlap(previous, next), match.offset > 0 else { return .noOverlap }
@@ -65,20 +90,29 @@ public struct ScrollingStitcher {
         // Replace the stationary footer so it appears only at the final bottom edge.
         // All allocations finish before the accepted image or reference frame changes.
         let start = next.height - match.footer - match.offset
-        let addition = try Self.copyRows(next.bytes, start: start, count: match.offset + match.footer, width: width)
-        var updated = strips
+        let addition = try Self.copyRows(next.bytes, start: start, count: match.offset, width: width)
+        let footer = match.footer > 0
+            ? try Self.copyRows(next.bytes, start: next.height - match.footer, count: match.footer, width: width) : nil
+        var firstRemoved = strips.count
+        var kept: Strip?
         var remaining = match.footer
-        while remaining > 0, let last = updated.popLast() {
+        while remaining > 0, firstRemoved > 0 {
+            firstRemoved -= 1
+            let last = strips[firstRemoved]
             if last.height > remaining {
-                let kept = last.height - remaining
-                updated.append(Strip(bytes: try Self.copyRows(last.bytes, start: 0, count: kept, width: width), height: kept))
+                let rows = last.height - remaining
+                kept = Strip(bytes: try Self.copyRows(last.bytes, start: 0, count: rows, width: width), height: rows)
                 remaining = 0
             } else {
                 remaining -= last.height
             }
         }
-        updated.append(Strip(bytes: addition, height: match.offset + match.footer))
-        strips = updated
+        strips.removeSubrange(firstRemoved..<strips.count)
+        if let kept { strips.append(kept) }
+        // Keep the footer separate so the next append removes it without
+        // copying the preceding body or retaining a full frame per new strip.
+        strips.append(Strip(bytes: addition, height: match.offset))
+        if let footer { strips.append(Strip(bytes: footer, height: match.footer)) }
         previous = next
         height += match.offset
         frameCount += 1
@@ -106,6 +140,45 @@ public struct ScrollingStitcher {
         return result
     }
 
+    /// Render the whole capture without assembling its full-resolution strips.
+    public func preview(maximumWidth: Int = 220, maximumHeight: Int = 2_400) throws -> CGImage {
+        let scale = min(1, Double(max(1, min(maximumWidth, 1_024))) / Double(width),
+                        Double(max(1, min(maximumHeight, 2_400))) / Double(height))
+        let previewWidth = max(1, Int(Double(width) * scale))
+        let previewHeight = max(1, Int(Double(height) * scale))
+        var data = Data(count: previewWidth * previewHeight * 4)
+        let columns = (0..<previewWidth).map { min(width - 1, ($0 * 2 + 1) * width / (previewWidth * 2)) * 4 }
+        data.withUnsafeMutableBytes { output in
+            let target = output.bindMemory(to: UInt8.self).baseAddress!
+            var firstRow = 0
+            var targetRow = 0
+            for strip in strips {
+                strip.bytes.withUnsafeBytes { input in
+                    let source = input.bindMemory(to: UInt8.self).baseAddress!
+                    while targetRow < previewHeight {
+                        let sourceRow = min(height - 1, (targetRow * 2 + 1) * height / (previewHeight * 2))
+                        guard sourceRow < firstRow + strip.height else { break }
+                        let sourceStart = (sourceRow - firstRow) * width * 4
+                        for x in 0..<previewWidth {
+                            let destination = (targetRow * previewWidth + x) * 4
+                            let origin = sourceStart + columns[x]
+                            for channel in 0..<4 { target[destination + channel] = source[origin + channel] }
+                        }
+                        targetRow += 1
+                    }
+                }
+                firstRow += strip.height
+            }
+        }
+        guard let provider = CGDataProvider(data: data as CFData),
+              let result = CGImage(
+                width: previewWidth, height: previewHeight, bitsPerComponent: 8, bitsPerPixel: 32,
+                bytesPerRow: previewWidth * 4, space: Self.colorSpace, bitmapInfo: Self.bitmapInfo,
+                provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+              ) else { throw ScrollingStitchingError.allocationFailed }
+        return result
+    }
+
     /// Visible changes must reach overlap detection: a small text change and a
     /// cursor have no reliable distinction in captured pixels alone.
     public static func framesMatch(_ a: CGImage, _ b: CGImage) -> Bool {
@@ -126,6 +199,42 @@ public struct ScrollingStitcher {
         let bytes: Data
         let sampleWidth: Int
         var samples: [UInt8] = []
+        var rowDetail: [Int] = []
+        var rowFeatures: [UInt64] = []
+        var edges: [UInt8] = []
+
+        init(_ buffer: CVPixelBuffer) throws {
+            width = CVPixelBufferGetWidth(buffer)
+            height = CVPixelBufferGetHeight(buffer)
+            try ScrollingStitcher.validate(width: width, height: height)
+            guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+                  !CVPixelBufferIsPlanar(buffer),
+                  CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+                throw ScrollingStitchingError.invalidPixelBuffer
+            }
+            defer { _ = CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(buffer),
+                  CVPixelBufferGetBytesPerRow(buffer) >= width * 4 else {
+                throw ScrollingStitchingError.invalidPixelBuffer
+            }
+            let byteCount = width * height * 4
+            guard let memory = malloc(byteCount) else { throw ScrollingStitchingError.allocationFailed }
+            // ScreenCaptureKit owns and reuses its IOSurface. Retain only this
+            // compact copy. vImage permutes packed bytes without changing their
+            // premultiplication, color values, or top-left origin, while honoring
+            // the source row stride.
+            var source = vImage_Buffer(data: base, height: vImagePixelCount(height),
+                                       width: vImagePixelCount(width), rowBytes: CVPixelBufferGetBytesPerRow(buffer))
+            var target = vImage_Buffer(data: memory, height: vImagePixelCount(height),
+                                       width: vImagePixelCount(width), rowBytes: width * 4)
+            let channels: [UInt8] = [2, 1, 0, 3]
+            let result = channels.withUnsafeBufferPointer {
+                vImagePermuteChannels_ARGB8888(&source, &target, $0.baseAddress!, vImage_Flags(kvImageDoNotTile))
+            }
+            guard result == kvImageNoError else { free(memory); throw ScrollingStitchingError.invalidPixelBuffer }
+            bytes = Data(bytesNoCopy: memory, count: byteCount, deallocator: .free)
+            sampleWidth = min(width, 64)
+        }
 
         init(_ image: CGImage) throws {
             width = image.width
@@ -151,34 +260,78 @@ public struct ScrollingStitcher {
 
         mutating func prepareSamples() {
             guard samples.isEmpty else { return }
-            samples = bytes.withUnsafeBytes { raw in
-                var sampled = [UInt8](repeating: 0, count: sampleWidth * height * 12)
+            let rowBytes = width * 4
+            var sampled = [UInt8](repeating: 0, count: sampleWidth * height * 12)
+            var nativeEdges = [UInt8](repeating: 0, count: width * height)
+            var detail = [Int](repeating: 0, count: height)
+            var features = [UInt64](repeating: 0, count: height)
+            bytes.withUnsafeBytes { raw in
                 let source = raw.bindMemory(to: UInt8.self).baseAddress!
-                for y in 0..<height {
-                    for x in 0..<sampleWidth {
-                        let start = x * width / sampleWidth
-                        let end = (x + 1) * width / sampleWidth
-                        let target = (y * sampleWidth + x) * 12
-                        // Every source column contributes. Point sampling can miss
-                        // a narrow text column or a scrollbar completely.
-                        for channel in 0..<4 {
-                            var minimum: UInt8 = 255
-                            var maximum: UInt8 = 0
-                            var sum = 0
-                            for sourceX in start..<end {
-                                let value = source[(y * width + sourceX) * 4 + channel]
-                                minimum = min(minimum, value)
-                                maximum = max(maximum, value)
-                                sum += Int(value)
+                sampled.withUnsafeMutableBufferPointer { samples in
+                    nativeEdges.withUnsafeMutableBufferPointer { edges in
+                        let target = samples.baseAddress!
+                        let edge = edges.baseAddress!
+                        for y in 0..<height {
+                            let row = y * width
+                            for x in 0..<sampleWidth {
+                                let start = x * width / sampleWidth
+                                let end = (x + 1) * width / sampleWidth
+                                var minimumR = 255, minimumG = 255, minimumB = 255
+                                var maximumR = 0, maximumG = 0, maximumB = 0
+                                var sumR = 0, sumG = 0, sumB = 0
+                                // Accumulate all channels in one source traversal.
+                                // Cache native directional edges in the same pass:
+                                // every candidate can reuse them without repeating
+                                // four neighbor comparisons per overlap pixel.
+                                for sourceX in start..<end {
+                                    let index = (row + sourceX) * 4
+                                    let r = Int(source[index])
+                                    let g = Int(source[index + 1])
+                                    let b = Int(source[index + 2])
+                                    minimumR = min(minimumR, r); maximumR = max(maximumR, r); sumR += r
+                                    minimumG = min(minimumG, g); maximumG = max(maximumG, g); sumG += g
+                                    minimumB = min(minimumB, b); maximumB = max(maximumB, b); sumB += b
+                                    var mask: UInt8 = 0
+                                    if y > 0, ScrollingStitcher.delta(source, index, source, index - rowBytes) > 16 { mask |= 1 }
+                                    if sourceX > 0, ScrollingStitcher.delta(source, index, source, index - 4) > 16 { mask |= 2 }
+                                    edge[row + sourceX] = mask
+                                }
+                                let count = end - start
+                                let meanR = sumR / count, meanG = sumG / count, meanB = sumB / count
+                                let index = (y * sampleWidth + x) * 12
+                                target[index] = UInt8(minimumR)
+                                target[index + 1] = UInt8(minimumG)
+                                target[index + 2] = UInt8(minimumB)
+                                target[index + 4] = UInt8(maximumR)
+                                target[index + 5] = UInt8(maximumG)
+                                target[index + 6] = UInt8(maximumB)
+                                target[index + 8] = UInt8(meanR)
+                                target[index + 9] = UInt8(meanG)
+                                target[index + 10] = UInt8(meanB)
+                                let center = (row + (start + end - 1) / 2) * 4
+                                target[index + 3] = source[center]
+                                target[index + 7] = source[center + 1]
+                                target[index + 11] = source[center + 2]
+                                let ranged = max(maximumR - minimumR, maximumG - minimumG, maximumB - minimumB) > 16
+                                if ranged { features[y] |= UInt64(1) << x }
+                                let above = y > 0 ? index - sampleWidth * 12 : index
+                                let left = x > 0 ? index - 12 : index
+                                if ranged
+                                    || abs(meanR - Int(target[above + 8])) > 16
+                                    || abs(meanG - Int(target[above + 9])) > 16
+                                    || abs(meanB - Int(target[above + 10])) > 16
+                                    || abs(meanR - Int(target[left + 8])) > 16
+                                    || abs(meanG - Int(target[left + 9])) > 16
+                                    || abs(meanB - Int(target[left + 10])) > 16 { detail[y] += 1 }
                             }
-                            sampled[target + channel] = minimum
-                            sampled[target + 4 + channel] = maximum
-                            sampled[target + 8 + channel] = UInt8(sum / (end - start))
                         }
                     }
                 }
-                return sampled
             }
+            samples = sampled
+            rowDetail = detail
+            rowFeatures = features
+            edges = nativeEdges
         }
     }
 
@@ -191,9 +344,13 @@ public struct ScrollingStitcher {
     private static let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
 
     private static func validate(_ image: CGImage) throws {
-        guard image.width > 0, image.height > 0 else { throw ScrollingStitchingError.invalidDimensions }
-        guard image.width <= maximumWidth, image.height <= maximumHeight,
-              image.height <= maximumPixels / image.width else { throw ScrollingStitchingError.imageTooLarge }
+        try validate(width: image.width, height: image.height)
+    }
+
+    private static func validate(width: Int, height: Int) throws {
+        guard width > 0, height > 0 else { throw ScrollingStitchingError.invalidDimensions }
+        guard width <= maximumWidth, height <= maximumHeight,
+              height <= maximumPixels / width else { throw ScrollingStitchingError.imageTooLarge }
     }
 
     private static func copyRows(_ data: Data, start: Int, count: Int, width: Int) throws -> Data {
@@ -230,6 +387,24 @@ public struct ScrollingStitcher {
     }
 
     private static func overlap(_ a: Raster, _ b: Raster) -> Match? {
+        // Keep pointer scopes around the entire search, rather than entering
+        // four Array buffer closures for every pair of candidate rows.
+        a.samples.withUnsafeBufferPointer { first in
+            b.samples.withUnsafeBufferPointer { second in
+                a.edges.withUnsafeBufferPointer { firstEdges in
+                    b.edges.withUnsafeBufferPointer { secondEdges in
+                        overlap(a, b, samplesA: first.baseAddress!, samplesB: second.baseAddress!,
+                                edgesA: firstEdges.baseAddress!, edgesB: secondEdges.baseAddress!)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func overlap(
+        _ a: Raster, _ b: Raster, samplesA: UnsafePointer<UInt8>, samplesB: UnsafePointer<UInt8>,
+        edgesA: UnsafePointer<UInt8>, edgesB: UnsafePointer<UInt8>
+    ) -> Match? {
         guard a.height >= 8 else { return nil }
         return a.bytes.withUnsafeBytes { first in
             b.bytes.withUnsafeBytes { second in
@@ -238,168 +413,207 @@ public struct ScrollingStitcher {
                 func stationary(_ y: Int) -> Bool {
                     for x in 0..<a.width {
                         let index = (y * a.width + x) * 4
+                        // Unlike candidate matching, edge removal must account for
+                        // every column so narrow moving content cannot be trimmed.
                         if delta(p, index, q, index) > 3 { return false }
                     }
                     return true
                 }
                 var header = 0
                 var footer = 0
-                // Only uninterrupted stationary edge strips can be treated as
-                // chrome. Keeping a large central body prevents blank-page guesses.
                 while header < a.height / 3, stationary(header) { header += 1 }
                 while footer < a.height / 3, stationary(a.height - 1 - footer) { footer += 1 }
-                let bodyHeight = a.height - header - footer
-                let minimumOverlap = max(4, bodyHeight / 5)
+                let end = a.height - footer
+                let bodyHeight = end - header
+                let minimumOverlap = max(8, min(48, bodyHeight / 10))
                 guard bodyHeight > minimumOverlap else { return nil }
-                var firstDetailedRows = 0
-                var secondDetailedRows = 0
-                let requiredRows = min(8, minimumOverlap)
-                for y in header..<(a.height - footer) {
-                    let neighbor = y + 1 < a.height - footer ? a.width * 4 : -a.width * 4
-                    var firstDetail = false
-                    var secondDetail = false
-                    for x in 0..<a.width {
-                        let index = (y * a.width + x) * 4
-                        firstDetail = firstDetail || delta(p, index, p, index + neighbor) > 12
-                            || (x > 0 && delta(p, index, p, index - 4) > 12)
-                        secondDetail = secondDetail || delta(q, index, q, index + neighbor) > 12
-                            || (x > 0 && delta(q, index, q, index - 4) > 12)
-                        if firstDetail && secondDetail { break }
+
+                // A detailed fixed sidebar cannot be represented by vertical
+                // strips. Refuse it rather than repeating its controls below.
+                var leftEnd = a.width
+                var rightStart = 0
+                var edgeDetail = [Bool](repeating: false, count: a.width)
+                for y in header..<end {
+                    let row = y * a.width
+                    // Shrink the possible fixed margins as soon as any row
+                    // moves. Row-order traversal keeps wide blank margins
+                    // contiguous in memory instead of striding by a full frame.
+                    for x in 0..<leftEnd {
+                        let index = (row + x) * 4
+                        if delta(p, index, q, index) > 8 { leftEnd = x; break }
+                        if y > header, edgesA[row + x] & 1 != 0 { edgeDetail[x] = true }
                     }
-                    if firstDetail { firstDetailedRows += 1 }
-                    if secondDetail { secondDetailedRows += 1 }
-                    if firstDetailedRows >= requiredRows && secondDetailedRows >= requiredRows { break }
-                }
-                // Whitespace alone produces many zero-error shifts. Reject it
-                // before spending time validating every possible alignment.
-                guard firstDetailedRows >= requiredRows, secondDetailedRows >= requiredRows else { return nil }
-                // A fixed sidebar may fall outside the shared rows of a large
-                // scroll. Extending it would repeat its icons or text.
-                for direction in [1, -1] {
-                    for x in stride(from: direction > 0 ? 0 : a.width - 1,
-                                    through: direction > 0 ? a.width - 1 : 0, by: direction) {
-                        var stationaryColumn = true
-                        var verticalDetail = false
-                        for y in header..<(a.height - footer) {
-                            let index = (y * a.width + x) * 4
-                            if delta(p, index, q, index) > 3 {
-                                stationaryColumn = false
-                                break
-                            }
-                            if y > header, delta(p, index, p, index - a.width * 4) > 12 { verticalDetail = true }
-                        }
-                        if !stationaryColumn { break }
-                        if verticalDetail { return nil }
+                    if leftEnd == a.width { continue }
+                    for x in stride(from: a.width - 1, through: max(rightStart, leftEnd), by: -1) {
+                        let index = (row + x) * 4
+                        if delta(p, index, q, index) > 8 { rightStart = x + 1; break }
+                        if y > header, edgesA[row + x] & 1 != 0 { edgeDetail[x] = true }
                     }
                 }
-                var acceptedOffset: Int?
-                // Short reverse overlaps still expose repeating content. They
-                // are considered for ambiguity, even when too short to append.
-                for distance in 1...(bodyHeight - 4) {
-                    let rows = bodyHeight - distance
-                    for direction in [-1, 1] {
-                        let startA = header + (direction > 0 ? distance : 0)
-                        let startB = header + (direction < 0 ? distance : 0)
-                        if coarseOverlapMatches(a, b, startA: startA, startB: startB, rows: rows),
-                           nativeOverlapMatches(a, b, startA: startA, startB: startB, rows: rows) {
-                            // Check upward alignments too: a periodic page must not turn
-                            // an upward scroll into an apparently valid downward one.
-                            guard acceptedOffset == nil else { return nil }
-                            acceptedOffset = distance * direction
+                if edgeDetail[..<leftEnd].contains(true) || edgeDetail[rightStart...].contains(true) { return nil }
+
+                // Keep native row positions, but search with compact signatures.
+                // One informative anchor per band avoids comparing every native
+                // pixel at every possible scroll distance.
+                var anchors: [Int] = []
+                let bands = min(24, bodyHeight)
+                for band in 0..<bands {
+                    let lower = header + band * bodyHeight / bands
+                    let upper = header + (band + 1) * bodyHeight / bands
+                    if let row = (lower..<upper).max(by: { b.rowDetail[$0] < b.rowDetail[$1] }),
+                       b.rowDetail[row] > 0 { anchors.append(row) }
+                }
+                // Dense anchors at both edges still find a short shared strip
+                // after a fast scroll, including the reverse ambiguity check.
+                for edge in [header, end - minimumOverlap] {
+                    for band in 0..<4 {
+                        let lower = edge + band * minimumOverlap / 4
+                        let upper = edge + (band + 1) * minimumOverlap / 4
+                        if let row = (lower..<upper).max(by: { b.rowDetail[$0] < b.rowDetail[$1] }),
+                           b.rowDetail[row] > 0, !anchors.contains(row) { anchors.append(row) }
+                    }
+                }
+                guard anchors.count >= 3 else { return nil }
+                var votes = [Int](repeating: 0, count: bodyHeight * 2 - 1)
+                for rowB in anchors {
+                    for rowA in header..<end where a.rowDetail[rowA] > 0 {
+                        let offset = rowA - rowB
+                        guard offset != 0, bodyHeight - abs(offset) >= 4 else { continue }
+                        if sampledRowsMatch(samplesA + rowA * a.sampleWidth * 12,
+                                            samplesB + rowB * a.sampleWidth * 12, width: a.sampleWidth,
+                                            features: a.rowFeatures[rowA] | b.rowFeatures[rowB]) {
+                            votes[offset + bodyHeight - 1] += 1
                         }
                     }
                 }
-                guard let acceptedOffset, acceptedOffset > 0,
-                      bodyHeight - acceptedOffset >= minimumOverlap else { return nil }
-                // A moving scrollbar thumb can occupy only the unshared middle
-                // of both frames. Require edge detail to have a shared anchor.
-                let rows = bodyHeight - acceptedOffset
-                for direction in [1, -1] {
-                    for x in stride(from: direction > 0 ? 0 : a.width - 1,
-                                    through: direction > 0 ? a.width - 1 : 0, by: direction) {
-                        var detail = false
-                        for y in (header + 1)..<(a.height - footer) {
-                            let index = (y * a.width + x) * 4
-                            if delta(p, index, p, index - a.width * 4) > 12
-                                || delta(q, index, q, index - a.width * 4) > 12 {
-                                detail = true
-                                break
-                            }
-                        }
-                        if !detail { continue }
-                        var sharedDetail = false
-                        for y in 1..<rows {
-                            let ai = ((header + acceptedOffset + y) * a.width + x) * 4
-                            let bi = ((header + y) * a.width + x) * 4
-                            if delta(p, ai, p, ai - a.width * 4) > 12 || delta(q, bi, q, bi - a.width * 4) > 12 {
-                                sharedDetail = true
-                                break
-                            }
-                        }
-                        guard sharedDetail else { return nil }
-                        break
+                let candidates = votes.indices.filter { votes[$0] >= 2 }.sorted {
+                    if votes[$0] != votes[$1] { return votes[$0] > votes[$1] }
+                    return abs($0 - bodyHeight + 1) < abs($1 - bodyHeight + 1)
+                }
+                guard !candidates.isEmpty else { return nil }
+
+                // Bound expensive native comparisons, but still screen the rest
+                // for plausible alternate seams rather than silently ignoring them.
+                var matches: [(offset: Int, error: Double)] = []
+                for (rank, candidate) in candidates.enumerated() {
+                    let offset = candidate - bodyHeight + 1
+                    let rows = bodyHeight - abs(offset)
+                    let startA = header + max(0, offset)
+                    let startB = header + max(0, -offset)
+                    var checked = 0
+                    var matching = 0
+                    for row in stride(from: 0, to: rows, by: max(1, rows / 48)) {
+                        checked += 1
+                        if sampledRowsMatch(samplesA + (startA + row) * a.sampleWidth * 12,
+                                            samplesB + (startB + row) * a.sampleWidth * 12, width: a.sampleWidth,
+                                            features: a.rowFeatures[startA + row] | b.rowFeatures[startB + row]) { matching += 1 }
+                    }
+                    guard matching * 100 >= checked * 88 else { continue }
+                    guard rank < 24 else { return nil }
+                    if let error = nativeOverlapError(
+                        a, b, p: p, q: q, edgesA: edgesA, edgesB: edgesB,
+                        startA: startA, startB: startB, rows: rows
+                    ) {
+                        // Two essentially exact seams already establish
+                        // repetition; avoid scanning the remaining candidates.
+                        if error < 0.001, matches.contains(where: { $0.error < 0.001 }) { return nil }
+                        matches.append((offset, error))
                     }
                 }
-                return Match(offset: acceptedOffset, footer: footer)
+                matches.sort { $0.error < $1.error }
+                guard let best = matches.first, best.offset > 0,
+                      bodyHeight - best.offset >= minimumOverlap else { return nil }
+                // Exact repeated patterns in either direction are ambiguous.
+                // Nearby subpixel-rendered alternatives also need a clear winner.
+                if matches.dropFirst().contains(where: { $0.error <= best.error + 0.01 }) { return nil }
+                return Match(offset: best.offset, footer: footer)
             }
         }
     }
 
-    private static func coarseOverlapMatches(
-        _ a: Raster, _ b: Raster, startA: Int, startB: Int, rows: Int
+    @inline(__always)
+    private static func sampledRowsMatch(
+        _ p: UnsafePointer<UInt8>, _ q: UnsafePointer<UInt8>, width: Int, features: UInt64
     ) -> Bool {
-        let rowCount = min(24, rows)
-        let rowBytes = a.sampleWidth * 12
-        return a.samples.withUnsafeBufferPointer { first in
-            b.samples.withUnsafeBufferPointer { second in
-                let p = first.baseAddress!
-                let q = second.baseAddress!
-                for row in 0..<rowCount {
-                    let y = row * (rows - 1) / max(1, rowCount - 1)
-                    let ai = (startA + y) * rowBytes
-                    let bi = (startB + y) * rowBytes
-                    for index in 0..<rowBytes {
-                        let difference = abs(Int(p[ai + index]) - Int(q[bi + index]))
-                        // Block extrema and averages cannot differ by more than
-                        // the allowed per-pixel noise in a valid alignment.
-                        if difference > 3 { return false }
-                    }
-                }
-                return true
+        var different = 0
+        var changed: UInt64 = 0
+        let allowed = max(1, width / 16)
+        for x in 0..<width {
+            let index = x * 12
+            // The range-derived feature mask is invariant across comparisons;
+            // only compute changed cells here, then intersect the two masks.
+            if abs(Int(p[index]) - Int(q[index])) > 12
+                || abs(Int(p[index + 1]) - Int(q[index + 1])) > 12
+                || abs(Int(p[index + 2]) - Int(q[index + 2])) > 12
+                || abs(Int(p[index + 4]) - Int(q[index + 4])) > 12
+                || abs(Int(p[index + 5]) - Int(q[index + 5])) > 12
+                || abs(Int(p[index + 6]) - Int(q[index + 6])) > 12
+                || abs(Int(p[index + 8]) - Int(q[index + 8])) > 8
+                || abs(Int(p[index + 9]) - Int(q[index + 9])) > 8
+                || abs(Int(p[index + 10]) - Int(q[index + 10])) > 8
+                || abs(Int(p[index + 3]) - Int(q[index + 3])) > 16
+                || abs(Int(p[index + 7]) - Int(q[index + 7])) > 16
+                || abs(Int(p[index + 11]) - Int(q[index + 11])) > 16 {
+                different += 1
+                if different > allowed { return false }
+                changed |= UInt64(1) << x
             }
         }
+        // Sparse ink must match even when most of the row is whitespace.
+        return (changed & features).nonzeroBitCount <= features.nonzeroBitCount / 8
     }
 
-    private static func nativeOverlapMatches(_ a: Raster, _ b: Raster, startA: Int, startB: Int, rows: Int) -> Bool {
-        a.bytes.withUnsafeBytes { first in
-            b.bytes.withUnsafeBytes { second in
-                let p = first.bindMemory(to: UInt8.self).baseAddress!
-                let q = second.bindMemory(to: UInt8.self).baseAddress!
-                let count = rows * a.width
-                var features = 0
-                var informativeRows = 0
-                var bias = [Int64](repeating: 0, count: 4)
-                for y in 0..<rows {
-                    var rowFeatures = 0
-                    for x in 0..<a.width {
-                        let ai = ((startA + y) * a.width + x) * 4
-                        let bi = ((startB + y) * a.width + x) * 4
-                        guard delta(p, ai, q, bi) <= 3 else { return false }
-                        for channel in 0..<4 { bias[channel] += Int64(p[ai + channel]) - Int64(q[bi + channel]) }
-                        let neighbor = y + 1 < rows ? a.width * 4 : -a.width * 4
-                        let verticalDetail = delta(p, ai, p, ai + neighbor) > 12 || delta(q, bi, q, bi + neighbor) > 12
-                        let horizontalDetail = x > 0 && (delta(p, ai, p, ai - 4) > 12 || delta(q, bi, q, bi - 4) > 12)
-                        if verticalDetail || horizontalDetail {
-                            features += 1
-                            rowFeatures += 1
-                        }
-                    }
-                    if rowFeatures > 0 { informativeRows += 1 }
+    private static func nativeOverlapError(
+        _ a: Raster, _ b: Raster, p: UnsafePointer<UInt8>, q: UnsafePointer<UInt8>,
+        edgesA: UnsafePointer<UInt8>, edgesB: UnsafePointer<UInt8>,
+        startA: Int, startB: Int, rows: Int
+    ) -> Double? {
+        let count = rows * a.width
+        let allowedDifferent = count * 3 / 100
+        var different = 0
+        var features = 0
+        var differentFeatures = 0
+        var informativeRows = 0
+        var error: Int64 = 0
+        var biasR: Int64 = 0, biasG: Int64 = 0, biasB: Int64 = 0
+        for y in 0..<rows {
+            var rowFeatures = 0
+            let rowA = (startA + y) * a.width
+            let rowB = (startB + y) * a.width
+            // Cached vertical edges refer to the pixel above. Match the original
+            // forward-neighbor rule, with a backward neighbor at the overlap end.
+            let verticalA = y + 1 < rows ? rowA + a.width : rowA
+            let verticalB = y + 1 < rows ? rowB + a.width : rowB
+            for x in 0..<a.width {
+                let ai = (rowA + x) * 4
+                let bi = (rowB + x) * 4
+                let r = Int(p[ai]) - Int(q[bi])
+                let g = Int(p[ai + 1]) - Int(q[bi + 1])
+                let b = Int(p[ai + 2]) - Int(q[bi + 2])
+                let alpha = Int(p[ai + 3]) - Int(q[bi + 3])
+                let difference = max(abs(r), abs(g), abs(b), abs(alpha))
+                if difference > 12 {
+                    different += 1
+                    if different > allowedDifferent { return nil }
                 }
-                return features >= max(4, min(32, count / 100))
-                    && informativeRows >= min(8, rows)
-                    && bias.allSatisfy { abs($0) * 2 <= Int64(count) }
+                error += Int64(min(difference, 24))
+                biasR += Int64(r); biasG += Int64(g); biasB += Int64(b)
+                let horizontal = (edgesA[rowA + x] | edgesB[rowB + x]) & 2 != 0
+                let vertical = rows > 1 && (edgesA[verticalA + x] | edgesB[verticalB + x]) & 1 != 0
+                if vertical || horizontal {
+                    features += 1
+                    rowFeatures += 1
+                    if difference > 12 { differentFeatures += 1 }
+                }
             }
+            if rowFeatures > 0 { informativeRows += 1 }
         }
+        let allowedBias = Int64(count) * 2
+        guard features >= max(4, min(32, count / 100)),
+              informativeRows >= min(8, rows),
+              differentFeatures * 100 <= features * 10,
+              abs(biasR) <= allowedBias, abs(biasG) <= allowedBias, abs(biasB) <= allowedBias else { return nil }
+        return Double(error) / Double(count * 24)
+            + Double(differentFeatures) / Double(max(1, features))
     }
 }

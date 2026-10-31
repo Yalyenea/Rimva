@@ -11,17 +11,20 @@ import ImageIO
         let createdAt: Date
         let fileURL: URL
         let savedFileURL: URL?
+        let windowBounds: CGRect?
 
-        init(id: UUID, createdAt: Date, fileURL: URL, savedFileURL: URL? = nil) {
+        init(id: UUID, createdAt: Date, fileURL: URL, savedFileURL: URL? = nil, windowBounds: CGRect? = nil) {
             self.id = id
             self.createdAt = createdAt
             self.fileURL = fileURL
             self.savedFileURL = savedFileURL
+            self.windowBounds = windowBounds
         }
     }
 
-    private struct ExportAssociation: Codable {
-        let savedFileURL: URL
+    private struct Metadata: Codable {
+        let savedFileURL: URL?
+        let windowBounds: CGRect?
     }
 
     @Published private(set) var entries: [Entry] = []
@@ -70,11 +73,11 @@ import ImageIO
         })
     }
 
-    @discardableResult func record(_ image: CGImage, savedFile: URL? = nil) -> Entry {
+    @discardableResult func record(_ image: CGImage, savedFile: URL? = nil, windowBounds: CGRect? = nil) -> Entry {
         let id = UUID()
         let entry = Entry(id: id, createdAt: Date(),
                           fileURL: directory.appendingPathComponent("\(Self.filenamePrefix)\(id.uuidString).png"),
-                          savedFileURL: savedFile?.standardizedFileURL)
+                          savedFileURL: savedFile?.standardizedFileURL, windowBounds: windowBounds)
         recordedEntries[id] = entry
         pendingImages[id] = image
         entries = Self.sorted(entries.filter {
@@ -88,8 +91,8 @@ import ImageIO
                     try ImageExporter.save(image, to: entry.fileURL)
                     // Atomic writes create a new inode; set its date after the final replacement.
                     try FileManager.default.setAttributes([.creationDate: entry.createdAt], ofItemAtPath: entry.fileURL.path)
-                    if let savedFileURL = entry.savedFileURL {
-                        let association = ExportAssociation(savedFileURL: savedFileURL)
+                    if entry.savedFileURL != nil || entry.windowBounds != nil {
+                        let association = Metadata(savedFileURL: entry.savedFileURL, windowBounds: entry.windowBounds)
                         try JSONEncoder().encode(association).write(to: Self.associationURL(for: entry.fileURL), options: .atomic)
                     }
                 }
@@ -175,15 +178,16 @@ import ImageIO
             guard let createdAt = values.creationDate else {
                 throw CocoaError(.fileReadUnknown, userInfo: [NSURLErrorKey: url])
             }
-            let association: ExportAssociation?
+            let association: Metadata?
             do {
-                association = try JSONDecoder().decode(ExportAssociation.self,
+                association = try JSONDecoder().decode(Metadata.self,
                                                       from: Data(contentsOf: associationURL(for: url)))
             } catch let error as NSError where error.domain == NSCocoaErrorDomain
                 && [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(error.code) {
                 association = nil
             }
-            return Entry(id: id, createdAt: createdAt, fileURL: url, savedFileURL: association?.savedFileURL)
+            return Entry(id: id, createdAt: createdAt, fileURL: url, savedFileURL: association?.savedFileURL,
+                         windowBounds: association?.windowBounds)
         }
     }
 

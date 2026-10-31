@@ -17,23 +17,36 @@ struct BackgroundAsset: Identifiable, Hashable {
 
 @MainActor
 final class BackgroundLibrary: ObservableObject {
+    struct ScanResult {
+        let images: [BackgroundAsset]
+        let folders: [String: [BackgroundAsset]]
+        let wallpapers: [BackgroundAsset]
+        let unreadableFolder: String?
+    }
+    typealias Scanner = @Sendable ([URL], [URL]) throws -> ScanResult
+
     static let shared = BackgroundLibrary()
     @Published private(set) var images: [BackgroundAsset] = []
     @Published private(set) var folders: [URL] = []
     @Published private(set) var wallpapers: [BackgroundAsset] = []
     @Published var error: String?
 
-    private let storage = UserDefaults.standard
+    private let storage: UserDefaults
+    private let scanner: Scanner
     private var imageURLs: [URL] = []
     private var folderAssets: [String: [BackgroundAsset]] = [:]
-    private var refreshTask: Task<Void, Never>?
+    private var refreshTask: Task<Void, Error>?
     private var generation = 0
 
-    private init() {
+    init(storage: UserDefaults = .standard, scanner: @escaping Scanner = { try BackgroundLibrary.scanAssets($0, $1) }) {
+        self.storage = storage
+        self.scanner = scanner
         imageURLs = (storage.stringArray(forKey: "backgroundImagePaths") ?? []).map { URL(fileURLWithPath: $0) }
         folders = (storage.stringArray(forKey: "backgroundFolderPaths") ?? []).map { URL(fileURLWithPath: $0, isDirectory: true) }
         refresh()
     }
+
+    deinit { refreshTask?.cancel() }
 
     func addImages() {
         let panel = NSOpenPanel()
@@ -67,35 +80,60 @@ final class BackgroundLibrary: ObservableObject {
         folderAssets[folder.standardizedFileURL.path] ?? []
     }
 
-    func refresh() {
-        generation += 1
+    @discardableResult
+    func refresh() -> Task<Void, Error> {
+        cancelRefresh()
         let currentGeneration = generation
-        refreshTask?.cancel()
         let imageURLs = imageURLs
         let folders = folders
+        let scanner = scanner
         // File trees can contain thousands of originals; enumerate without blocking the editor.
-        refreshTask = Task { [weak self] in
-            let result = await Task.detached(priority: .utility) {
-                let images = Self.sortedAssets(imageURLs.filter(Self.isImage))
-                var contents: [String: [BackgroundAsset]] = [:]
-                var unreadableFolder: String?
-                for folder in folders {
-                    guard !Task.isCancelled else { break }
-                    let scan = Self.scan(folder, system: false)
-                    contents[folder.standardizedFileURL.path] = scan.assets
-                    if scan.failed { unreadableFolder = folder.lastPathComponent }
-                }
-                let wallpapers = Self.sortedAssets(Self.wallpaperRoots.flatMap {
-                    Self.scan($0, system: true).assets.map(\.url)
-                })
-                return (images, contents, wallpapers, unreadableFolder)
-            }.value
-            guard let self, !Task.isCancelled, self.generation == currentGeneration else { return }
-            self.images = result.0
-            self.folderAssets = result.1
-            self.wallpapers = result.2
-            if let folder = result.3 { self.error = L("无法读取图片文件夹：%@", folder) }
+        let task = Task { [weak self] in
+            try Task.checkCancellation()
+            let scan = Task.detached(priority: .utility) { try scanner(imageURLs, folders) }
+            // Detached work does not inherit cancellation from the task awaiting its value.
+            let result = try await withTaskCancellationHandler {
+                try await scan.value
+            } onCancel: {
+                scan.cancel()
+            }
+            try Task.checkCancellation()
+            guard let self, self.generation == currentGeneration else { return }
+            self.images = result.images
+            self.folderAssets = result.folders
+            self.wallpapers = result.wallpapers
+            if let folder = result.unreadableFolder { self.error = L("无法读取图片文件夹：%@", folder) }
         }
+        refreshTask = task
+        return task
+    }
+
+    func cancelRefresh() {
+        generation += 1
+        refreshTask?.cancel()
+        refreshTask = nil
+    }
+
+    nonisolated static func scanAssets(_ imageURLs: [URL], _ folders: [URL]) throws -> ScanResult {
+        let images = try sortedAssets(imageURLs.filter {
+            try Task.checkCancellation()
+            return isImage($0)
+        })
+        var contents: [String: [BackgroundAsset]] = [:]
+        var unreadableFolder: String?
+        for folder in folders {
+            try Task.checkCancellation()
+            let scan = try scan(folder, system: false)
+            contents[folder.standardizedFileURL.path] = scan.assets
+            if scan.failed { unreadableFolder = folder.lastPathComponent }
+        }
+        var wallpaperURLs: [URL] = []
+        for root in wallpaperRoots {
+            try Task.checkCancellation()
+            wallpaperURLs.append(contentsOf: try scan(root, system: true).assets.map(\.url))
+        }
+        return ScanResult(images: images, folders: contents, wallpapers: try sortedAssets(wallpaperURLs),
+                          unreadableFolder: unreadableFolder)
     }
 
     nonisolated private static var wallpaperRoots: [URL] {
@@ -108,7 +146,8 @@ final class BackgroundLibrary: ObservableObject {
         ].map { URL(fileURLWithPath: $0, isDirectory: true) }
     }
 
-    nonisolated private static func scan(_ folder: URL, system: Bool) -> (assets: [BackgroundAsset], failed: Bool) {
+    nonisolated private static func scan(_ folder: URL, system: Bool) throws -> (assets: [BackgroundAsset], failed: Bool) {
+        try Task.checkCancellation()
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             return ([], !system)
@@ -116,11 +155,11 @@ final class BackgroundLibrary: ObservableObject {
         var failed = false
         guard let iterator = FileManager.default.enumerator(
             at: folder, includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
-            options: [], errorHandler: { _, _ in failed = true; return true }
+            options: [], errorHandler: { _, _ in failed = true; return !Task.isCancelled }
         ) else { return ([], !system) }
         var urls: [URL] = []
         for case let url as URL in iterator {
-            guard !Task.isCancelled else { break }
+            try Task.checkCancellation()
             let name = url.lastPathComponent.lowercased()
             if system, name == ".thumbnails" || name.contains("thumbnail") {
                 iterator.skipDescendants()
@@ -128,7 +167,7 @@ final class BackgroundLibrary: ObservableObject {
             }
             if isImage(url) { urls.append(url) }
         }
-        return (sortedAssets(urls), failed)
+        return (try sortedAssets(urls), failed)
     }
 
     nonisolated private static func isImage(_ url: URL) -> Bool {
@@ -144,8 +183,17 @@ final class BackgroundLibrary: ObservableObject {
         return urls.map(\.standardizedFileURL).filter { seen.insert($0.path).inserted }
     }
 
-    nonisolated private static func sortedAssets(_ urls: [URL]) -> [BackgroundAsset] {
-        unique(urls).map { BackgroundAsset(url: $0) }.sorted {
+    nonisolated private static func sortedAssets(_ urls: [URL]) throws -> [BackgroundAsset] {
+        var seen = Set<String>()
+        var assets: [BackgroundAsset] = []
+        for url in urls {
+            try Task.checkCancellation()
+            let asset = BackgroundAsset(url: url)
+            if seen.insert(asset.id).inserted { assets.append(asset) }
+        }
+        try Task.checkCancellation()
+        return try assets.sorted {
+            try Task.checkCancellation()
             let order = $0.name.localizedStandardCompare($1.name)
             return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
         }

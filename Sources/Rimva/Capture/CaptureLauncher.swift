@@ -177,7 +177,8 @@ private struct CaptureLauncherView: View {
                         Spacer(minLength: 4)
                         shortcut("6")
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.leading, 12)
+                    .padding(.trailing, 8)
                     .frame(maxWidth: .infinity).frame(height: 26)
                     .contentShape(Rectangle())
                 }

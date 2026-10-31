@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import ImageIO
 import RimvaCore
 import UniformTypeIdentifiers
@@ -25,7 +26,10 @@ enum ImageExporter {
     }
 
     @MainActor static func copy(_ image: CGImage) throws {
-        let data = try png(image)
+        try copy(png: png(image))
+    }
+
+    @MainActor static func copy(png data: Data) throws {
         NSPasteboard.general.clearContents()
         guard NSPasteboard.general.setData(data, forType: .png) else { throw ExportError.clipboard }
     }
@@ -41,37 +45,81 @@ enum ImageExporter {
     }
 
     static func saveAutomatically(_ image: CGImage, in folder: URL) throws -> URL {
+        try saveAutomatically(png: png(image), in: folder)
+    }
+
+    static func saveAutomatically(png data: Data, in folder: URL) throws -> URL {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let temporary = folder.appendingPathComponent(".rimva-export-\(UUID().uuidString)")
+        try data.write(to: temporary, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: temporary) }
         let name = (suggestedName() as NSString).deletingPathExtension
         var url = folder.appendingPathComponent(name + ".png")
         var suffix = 2
-        // Rapid captures can share a timestamp; each capture must keep its own file.
-        while FileManager.default.fileExists(atPath: url.path) {
+        // Publish complete bytes atomically, refusing a concurrent capture's destination.
+        // Foundation's atomic and withoutOverwriting options cannot be combined.
+        while renamex_np(temporary.path, url.path, UInt32(RENAME_EXCL)) != 0 {
+            let error = errno
+            guard error == EEXIST else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(error), userInfo: [NSFilePathErrorKey: url.path])
+            }
             url = folder.appendingPathComponent("\(name) \(suffix).png")
             suffix += 1
         }
-        try save(image, to: url)
         return url
     }
 
     static func read(_ url: URL) throws -> CGImage {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let type = CGImageSourceGetType(source),
-              let contentType = UTType(type as String),
-              contentType.conforms(to: .png) || contentType.conforms(to: .jpeg) else {
+        try Task.checkCancellation()
+        guard url.isFileURL,
+              let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             throw ExportError.unreadable
         }
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let width = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
-        let height = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        return try read(source, allowedTypes: [.png, .jpeg])
+    }
+
+    static func read(data: Data) throws -> CGImage {
+        try Task.checkCancellation()
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            throw ExportError.unreadable
+        }
+        return try read(source, allowedTypes: [.png, .tiff])
+    }
+
+    private static func read(_ source: CGImageSource, allowedTypes: [UTType]) throws -> CGImage {
+        try Task.checkCancellation()
+        guard let type = CGImageSourceGetType(source),
+              let contentType = UTType(type as String),
+              allowedTypes.contains(where: { contentType.conforms(to: $0) }) else {
+            throw ExportError.unreadable
+        }
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              let depth = (properties[kCGImagePropertyDepth] as? NSNumber)?.doubleValue,
+              width.isFinite, height.isFinite, depth.isFinite,
+              width > 0, height > 0, depth > 0,
+              width.rounded(.down) == width, height.rounded(.down) == height,
+              depth.rounded(.down) == depth else { throw ExportError.undecodable }
+        // Match the renderer's limits before decoding, including our tallest scrolling captures.
+        guard width <= 32_768, height <= 32_768, depth <= 32 else { throw ImageRenderingError.imageTooLarge }
+        let (pixels, pixelOverflow) = Int(width).multipliedReportingOverflow(by: Int(height))
+        // Budget for four channels, retaining support for full-size 16-bit PNG/TIFF inputs.
+        let bytesPerPixel = max(1, Int(ceil(depth / 8))) * 4
+        let (decodedBytes, byteOverflow) = pixels.multipliedReportingOverflow(by: bytesPerPixel)
+        guard !pixelOverflow, !byteOverflow, pixels <= 100_000_000, decodedBytes <= 800_000_000 else {
+            throw ImageRenderingError.imageTooLarge
+        }
+        try Task.checkCancellation()
         // Apply camera orientation without reducing the original pixel dimensions.
         let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                                        kCGImageSourceCreateThumbnailWithTransform: true,
-                                       kCGImageSourceThumbnailMaxPixelSize: max(width, height),
+                                       kCGImageSourceThumbnailMaxPixelSize: Int(max(width, height)),
                                        kCGImageSourceShouldCacheImmediately: true]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             throw ExportError.undecodable
         }
+        try Task.checkCancellation()
         return image
     }
 }

@@ -201,9 +201,11 @@ public struct Annotation: Identifiable, Equatable {
 public struct EditState: Equatable {
     public var crop: CGRect?
     public var annotations: [Annotation]
+    public var windowBounds: CGRect?
 
-    public init(crop: CGRect? = nil, annotations: [Annotation] = []) {
+    public init(crop: CGRect? = nil, annotations: [Annotation] = [], windowBounds: CGRect? = nil) {
         self.crop = crop
         self.annotations = annotations
+        self.windowBounds = windowBounds
     }
 }

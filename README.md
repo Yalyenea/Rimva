@@ -81,6 +81,10 @@ The stacked-image icon at the top right opens capture history. It reads PNG, JPG
 
 Opening history, changing the save folder, or selecting Refresh reloads the files. Switching images prompts you to save unsaved edits.
 
+Image imports are checked before decoding: up to 32,768 pixels per side and 100 million pixels total, with a decoded-memory limit based on bit depth. Import decoding, export rendering, PNG encoding, and file writes run in the background. Saves preserve request order. If you edit the current document during scrolling capture, the completed capture stays in history without replacing those edits.
+
+Closing the editor releases its image and previews. After capture writes finish and the app is idle for five seconds, Rimva returns unused allocator pages to the system. Opening a window or starting capture cancels pending reclamation.
+
 Quiet Launch at Login runs Rimva in the background. If the menu bar icon is hidden, press `⌃⌥S` → `6` to open Settings.
 
 ## Development
