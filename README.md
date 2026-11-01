@@ -60,7 +60,7 @@ Open Editor After Capture is off by default. After copying or saving, Rimva retu
 
 After the confirmation disappears, `⌃⌥S` → `5` restores the latest original if the editor is empty. Existing edits are preserved. If automatic output is disabled or fails, Rimva opens the editor to retain the image.
 
-For scrolling capture, select the scrolling content, excluding fixed sidebars and scrollbars. Scroll down in sections; Rimva stitches when scrolling settles. Choose Done to apply automatic output actions, or Open in Editor to continue editing. If matching is unreliable, you can roll back, select a new region, or keep the portion already stitched.
+For scrolling capture, select the scrolling content, excluding fixed sidebars and scrollbars. Scroll down manually in sections; Rimva captures intermediate frames and stitches overlapping content. Before scrolling begins, the first screen stays live so caret and hover changes do not trigger a matching warning. Choose Done to apply automatic output actions, or Open in Editor to continue editing. If matching is unreliable, you can roll back, select a new region, or keep the portion already stitched. Auto-scroll and screenshot clarity checks are tracked in [TODO.md](TODO.md).
 
 The first capture requires screen recording access in System Settings.
 

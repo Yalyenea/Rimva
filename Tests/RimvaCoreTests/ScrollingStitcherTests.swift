@@ -200,6 +200,18 @@ final class ScrollingStitcherTests: XCTestCase {
         XCTAssertEqual(output.dataProvider!.data! as Data, expected.dataProvider!.data! as Data)
     }
 
+    func testSparseUniqueTextLineCanBeStitchedAcrossWhiteSpace() throws {
+        func page(_ x: Int, _ y: Int) -> [UInt8] {
+            guard (80..<86).contains(y), (40..<280).contains(x) else { return [255, 255, 255, 255] }
+            return documentPixel(x, y)
+        }
+        let first = try fixture(width: 320, height: 160, pixel: page)
+        let next = try fixture(width: 320, height: 160) { x, y in page(x, y + 20) }
+        var stitcher = try ScrollingStitcher(first: first)
+        XCTAssertEqual(try stitcher.append(next), .appended(pixels: 20))
+        try assertPixels(stitcher.image(), equalTo: fixture(width: 320, height: 180, pixel: page))
+    }
+
     func testNarrowContentBetweenSamplingColumnsKeepsEveryRow() throws {
         func page(_ x: Int, _ y: Int) -> [UInt8] {
             x < 4 ? documentPixel(x, y) : [255, 255, 255, 255]

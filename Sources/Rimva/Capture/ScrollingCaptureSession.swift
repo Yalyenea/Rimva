@@ -179,18 +179,25 @@ final class ScrollingCaptureSession {
     }
 
     private func observeScrolling() {
-        if let monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel, handler: { [weak self] event in
-            self?.markScrolling()
+        let events: NSEvent.EventTypeMask = [.scrollWheel, .leftMouseDragged, .keyDown]
+        if let monitor = NSEvent.addLocalMonitorForEvents(matching: events, handler: { [weak self] event in
+            self?.markScrolling(event)
             return event
         }) { mouseMonitors.append(monitor) }
-        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel, handler: { [weak self] _ in
-            self?.markScrolling()
+        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: events, handler: { [weak self] event in
+            self?.markScrolling(event)
         }) { mouseMonitors.append(monitor) }
     }
 
-    private func markScrolling() {
+    private func markScrolling(_ event: NSEvent) {
+        let navigationKey = event.type == .keyDown && [49, 116, 121, 123, 124, 125, 126].contains(event.keyCode)
+        guard event.type != .keyDown || navigationKey else { return }
         let global = region.offsetBy(dx: screen.frame.minX, dy: screen.frame.minY)
-        guard running, !progress.busy, global.contains(NSEvent.mouseLocation) else { return }
+        // The scrollbar normally sits outside the selected document region.
+        let draggingOnScreen = event.type == .leftMouseDragged && screen.frame.contains(NSEvent.mouseLocation)
+        guard running, !progress.busy,
+              navigationKey || draggingOnScreen || global.contains(NSEvent.mouseLocation) else { return }
+        buffer?.beginScrolling()
         progress.isScrolling = true
         motionTask?.cancel()
         motionTask = Task { [weak self] in
@@ -270,7 +277,7 @@ final class ScrollingCaptureSession {
     }
 }
 
-private struct ScrollCaptureUpdate: @unchecked Sendable {
+struct ScrollCaptureUpdate: @unchecked Sendable {
     var result: ScrollingAppendResult?
     var width: Int
     var height: Int
@@ -279,7 +286,7 @@ private struct ScrollCaptureUpdate: @unchecked Sendable {
 }
 
 /// The bounded system queue owns all stitching. Never enqueue a full image and Task per frame.
-private final class ScrollCaptureBuffer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+final class ScrollCaptureBuffer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     let queue = DispatchQueue(label: "Rimva.ScrollCapture", qos: .userInitiated)
     private let onUpdate: @Sendable (ScrollCaptureUpdate) -> Void
     private let onError: @Sendable (Error) -> Void
@@ -291,6 +298,7 @@ private final class ScrollCaptureBuffer: NSObject, SCStreamOutput, SCStreamDeleg
     private var publishScheduled = false
     private var previewDirty = false
     private var terminalError: Error?
+    private var hasScrollInput = false
 
     init(onUpdate: @escaping @Sendable (ScrollCaptureUpdate) -> Void, onError: @escaping @Sendable (Error) -> Void) {
         self.onUpdate = onUpdate
@@ -303,11 +311,33 @@ private final class ScrollCaptureBuffer: NSObject, SCStreamOutput, SCStreamDeleg
               let status = attachments.first?[.status] as? Int,
               status == SCFrameStatus.complete.rawValue,
               let pixels = sampleBuffer.imageBuffer else { return }
+        consume(pixels)
+    }
+
+    func beginScrolling() {
+        queue.async { [self] in hasScrollInput = true }
+    }
+
+    /// Called on the capture queue, including by tests with synthetic stream frames.
+    func consume(_ pixels: CVPixelBuffer) {
+        guard accepting else { return }
         autoreleasepool {
             do {
                 // Mutate the stored value directly. A temporary stitcher keeps its strips
                 // shared and forces Swift to copy their growing list on every append.
                 if let result = try stitcher?.append(pixelBuffer: pixels) {
+                    // A valid visual seam wins even if the input monitor runs late,
+                    // or scrolling came from a keyboard or an application command.
+                    if case .appended = result { hasScrollInput = true }
+                    if result == .noOverlap, !hasScrollInput {
+                        // Before scrolling, caret/hover/selection transitions update
+                        // the first screen; they are not a failed scrolling seam.
+                        stitcher = try ScrollingStitcher(firstPixelBuffer: pixels)
+                        latestResult = nil
+                        previewDirty = true
+                        schedulePublish()
+                        return
+                    }
                     // Static frames neither redraw the preview nor erase a missed-overlap warning.
                     if result == .unchanged {
                         guard latestResult == .noOverlap else { return }

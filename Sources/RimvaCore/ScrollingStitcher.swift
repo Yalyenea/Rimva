@@ -283,7 +283,23 @@ public struct ScrollingStitcher {
                                 // Cache native directional edges in the same pass:
                                 // every candidate can reuse them without repeating
                                 // four neighbor comparisons per overlap pixel.
-                                for sourceX in start..<end {
+                                // Most document cells are flat background. Compare their bytes
+                                // in bulk, then skip per-pixel color and edge calculations.
+                                let first = (row + start) * 4
+                                let flat = memcmp(source + first, source + first + 4, (end - start - 1) * 4) == 0
+                                    && (y == 0 || memcmp(source + first, source + first - rowBytes, (end - start) * 4) == 0)
+                                if flat {
+                                    minimumR = Int(source[first]); maximumR = minimumR
+                                    minimumG = Int(source[first + 1]); maximumG = minimumG
+                                    minimumB = Int(source[first + 2]); maximumB = minimumB
+                                    sumR = minimumR * (end - start)
+                                    sumG = minimumG * (end - start)
+                                    sumB = minimumB * (end - start)
+                                    if start > 0, ScrollingStitcher.delta(source, first, source, first - 4) > 16 {
+                                        edge[row + start] = 2
+                                    }
+                                }
+                                for sourceX in start..<(flat ? start : end) {
                                     let index = (row + sourceX) * 4
                                     let r = Int(source[index])
                                     let g = Int(source[index + 1])
@@ -473,7 +489,7 @@ public struct ScrollingStitcher {
                            b.rowDetail[row] > 0, !anchors.contains(row) { anchors.append(row) }
                     }
                 }
-                guard anchors.count >= 3 else { return nil }
+                guard anchors.count >= 2 else { return nil }
                 var votes = [Int](repeating: 0, count: bodyHeight * 2 - 1)
                 for rowB in anchors {
                     for rowA in header..<end where a.rowDetail[rowA] > 0 {
@@ -569,6 +585,28 @@ public struct ScrollingStitcher {
         startA: Int, startB: Int, rows: Int
     ) -> Double? {
         let count = rows * a.width
+        // Integer-position document scrolling often has byte-identical overlap.
+        // Keep the same texture requirement while avoiding repeated color arithmetic.
+        if memcmp(p + startA * a.width * 4, q + startB * a.width * 4, count * 4) == 0 {
+            var features = 0
+            var informativeRows = 0
+            for y in 0..<rows {
+                let rowA = (startA + y) * a.width
+                let rowB = (startB + y) * a.width
+                let verticalA = y + 1 < rows ? rowA + a.width : rowA
+                let verticalB = y + 1 < rows ? rowB + a.width : rowB
+                let before = features
+                for x in 0..<a.width {
+                    if (edgesA[rowA + x] | edgesB[rowB + x]) & 2 != 0
+                        || (rows > 1 && (edgesA[verticalA + x] | edgesB[verticalB + x]) & 1 != 0) {
+                        features += 1
+                    }
+                }
+                if features > before { informativeRows += 1 }
+                if features >= max(4, min(32, count / 100)), informativeRows >= min(4, rows) { return 0 }
+            }
+            return nil
+        }
         let allowedDifferent = count * 3 / 100
         var different = 0
         var features = 0
@@ -610,7 +648,9 @@ public struct ScrollingStitcher {
         }
         let allowedBias = Int64(count) * 2
         guard features >= max(4, min(32, count / 100)),
-              informativeRows >= min(8, rows),
+              // A short unique text line can establish a seam across whitespace.
+              // Pixel agreement and competing offsets still reject repeated patterns.
+              informativeRows >= min(4, rows),
               differentFeatures * 100 <= features * 10,
               abs(biasR) <= allowedBias, abs(biasG) <= allowedBias, abs(biasB) <= allowedBias else { return nil }
         return Double(error) / Double(count * 24)
