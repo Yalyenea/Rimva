@@ -6,6 +6,7 @@ import RimvaCore
 final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     var onActivate: (() -> Void)?
     var onConfirm: ((Bool) -> Void)?
+    var onCopyText: (() -> Void)?
     var onCancel: (() -> Void)?
     var toolbarSafeBounds: NSRect { didSet { needsLayout = true } }
     var isWindowMode = false { didSet { refreshLabels(); refresh() } }
@@ -14,6 +15,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     var selectedRect: NSRect? { selection }
     private(set) var selectedWindowIndex: Int?
     var canConfirm: Bool {
+        guard !isRecognizingText else { return false }
         if isWindowMode { return selectedWindowIndex != nil }
         guard let selection, let pixelRect else { return false }
         return isScrollingMode ? selection.width >= 40 && selection.height >= 80 : pixelRect.width >= 1 && pixelRect.height >= 1
@@ -34,6 +36,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     private let toolbar = CaptureToolbarSurface()
     private let cancelButton = CaptureActionButton(title: "", target: nil, action: nil)
     private let editorButton = CaptureActionButton(title: "", target: nil, action: nil)
+    private let copyTextButton = CaptureActionButton(title: "", target: nil, action: nil)
     private let confirmButton = CaptureActionButton(title: "", target: nil, action: nil)
     private let widthField = NSTextField(string: "")
     private let heightField = NSTextField(string: "")
@@ -43,6 +46,8 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     private var ratioIndex = 0
     var precisionControlsVisible: Bool { !ratioPanel.isHidden }
     private var pointer: NSPoint?
+    private(set) var isRecognizingText = false
+    private var recognitionMessage: String?
     private var selectedRatio: CGFloat? { [nil, CGFloat(1), CGFloat(4) / 3, CGFloat(16) / 9][ratioIndex] }
 
     private enum Drag {
@@ -56,7 +61,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         super.init(frame: NSRect(origin: .zero, size: size))
         appearance = Preferences.shared.appearance.native
         addSubview(toolbar)
-        for button in [cancelButton, editorButton, confirmButton] {
+        for button in [cancelButton, copyTextButton, editorButton, confirmButton] {
             button.cell = CaptureActionCell(textCell: "")
             button.setButtonType(.momentaryPushIn)
             button.isBordered = false
@@ -67,9 +72,12 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         }
         (cancelButton.cell as? CaptureActionCell)?.symbol = "xmark"
         (editorButton.cell as? CaptureActionCell)?.symbol = "pencil"
+        (copyTextButton.cell as? CaptureActionCell)?.symbol = "text.viewfinder"
         (confirmButton.cell as? CaptureActionCell)?.symbol = "viewfinder"
         cancelButton.action = #selector(cancelSelection)
         editorButton.action = #selector(editSelection)
+        copyTextButton.action = #selector(copySelectionText)
+        copyTextButton.isEnabled = false
         editorButton.isEnabled = false
         confirmButton.action = #selector(confirmSelection)
         confirmButton.isEnabled = false
@@ -125,6 +133,10 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         editorButton.toolTip = L("在编辑器中打开")
         editorButton.setAccessibilityLabel(L("在编辑器中打开"))
         editorButton.isHidden = isScrollingMode
+        copyTextButton.title = L("复制文字")
+        copyTextButton.toolTip = isRecognizingText ? L("正在识别文字…") : L("复制文字") + " (⇧⌘C)"
+        copyTextButton.setAccessibilityLabel(L("复制文字"))
+        copyTextButton.isHidden = isScrollingMode || isWindowMode
         confirmButton.title = isScrollingMode ? L("开始") : L("截图")
         confirmButton.toolTip = isScrollingMode ? L("按回车开始") : L("按回车截图")
         ratioButtons.first?.title = L("自由")
@@ -145,7 +157,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     @objc private func refreshAppearance() {
         appearance = Preferences.shared.appearance.native
         for field in [widthField, heightField] { field.textColor = Preferences.shared.palette.text }
-        for view in [toolbar, cancelButton, editorButton, confirmButton, ratioButton, ratioPanel, widthField, heightField] { view.needsDisplay = true }
+        for view in [toolbar, cancelButton, copyTextButton, editorButton, confirmButton, ratioButton, ratioPanel, widthField, heightField] { view.needsDisplay = true }
         needsDisplay = true
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -168,7 +180,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     override func layout() {
         super.layout()
         let showPrecision = selection != nil && !isWindowMode && !isFullScreenMode && canAdjustSelection
-        let buttons = isScrollingMode ? [cancelButton, confirmButton] : [editorButton, cancelButton, confirmButton]
+        let buttons = isScrollingMode ? [cancelButton, confirmButton] : [copyTextButton, editorButton, cancelButton, confirmButton]
         // Text width + 14-point icon + 5-point gap + symmetric 8-point padding.
         let actionWidths = buttons.map { ceil($0.attributedTitle.size().width + 35) }
         let precisionWidth: CGFloat = showPrecision ? 162 : 0
@@ -298,6 +310,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     override func mouseExited(with event: NSEvent) { pointer = nil; needsDisplay = true }
 
     override func mouseDown(with event: NSEvent) {
+        guard !isRecognizingText else { return }
         dismissPrecisionControls()
         onActivate?()
         if !isWindowMode {
@@ -341,6 +354,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard !isRecognizingText else { return }
         guard let drag else { return }
         let point = clamped(convert(event.locationInWindow, from: nil))
         pointer = point
@@ -418,6 +432,12 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         }
         if let pointer, !isWindowMode, !isFullScreenMode, selection == nil || drag != nil { drawMagnifier(at: pointer) }
 
+        if let message = recognitionMessage {
+            let above = toolbar.frame.maxY + 8
+            let y = above + 28 < toolbarSafeBounds.maxY ? above : toolbar.frame.minY - 34
+            drawBadge(message, centerX: toolbar.frame.midX, y: y, fontSize: 12)
+        }
+
     }
 
     func selectedImage() -> CGImage? {
@@ -449,10 +469,12 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     }
 
     private func refresh() {
+        recognitionMessage = nil
         toolbar.isHidden = isWindowMode
         if isWindowMode { dismissPrecisionControls() }
         confirmButton.isEnabled = canConfirm
         editorButton.isEnabled = canConfirm
+        copyTextButton.isEnabled = canConfirm
         needsLayout = true
         if let pixelRect {
             widthField.integerValue = Int(pixelRect.width); heightField.integerValue = Int(pixelRect.height)
@@ -462,6 +484,12 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     }
 
     override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.intersection([.command, .shift, .option, .control]) == [.command, .shift],
+           event.charactersIgnoringModifiers?.lowercased() == "c" {
+            copySelectionText()
+            return
+        }
+        guard !isRecognizingText else { return }
         guard [123, 124, 125, 126].contains(event.keyCode), !isWindowMode, !isFullScreenMode,
               let image, var selection else { super.keyDown(with: event); return }
         let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
@@ -562,6 +590,20 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     }
 
     @objc private func cancelSelection() { onCancel?() }
+    @objc private func copySelectionText() {
+        guard canConfirm, !isWindowMode, !isScrollingMode else { return }
+        onCopyText?()
+    }
+
+    func setTextRecognitionState(isRecognizing: Bool, message: String? = nil) {
+        isRecognizingText = isRecognizing
+        refresh()
+        recognitionMessage = isRecognizing ? L("正在识别文字…") : message
+        (copyTextButton.cell as? CaptureActionCell)?.symbol = isRecognizing ? "hourglass" : "text.viewfinder"
+        for field in [widthField, heightField] { field.isEnabled = !isRecognizing }
+        ratioButton.isEnabled = !isRecognizing
+        refreshLabels()
+    }
     @objc private func editSelection() { if canConfirm { onConfirm?(true) } else { NSSound.beep() } }
     @objc private func confirmSelection() { if canConfirm { onConfirm?(false) } else { NSSound.beep() } }
 }
@@ -684,12 +726,22 @@ private final class CaptureActionCell: NSButtonCell {
             }
             path.close()
             path.move(to: NSPoint(x: 8, y: 11)); path.line(to: NSPoint(x: 11, y: 8))
-        case "viewfinder":
+        case "viewfinder", "text.viewfinder":
             for (x, y, dx, dy) in [(1.0, 1.0, 1.0, 1.0), (13.0, 1.0, -1.0, 1.0),
                                     (13.0, 13.0, -1.0, -1.0), (1.0, 13.0, 1.0, -1.0)] {
                 path.move(to: NSPoint(x: x, y: y + 3 * dy))
                 path.line(to: NSPoint(x: x, y: y)); path.line(to: NSPoint(x: x + 3 * dx, y: y))
             }
+            if symbol == "text.viewfinder" {
+                for y in [5.0, 7.0, 9.0] {
+                    path.move(to: NSPoint(x: 5, y: y)); path.line(to: NSPoint(x: 9, y: y))
+                }
+            }
+        case "hourglass":
+            path.move(to: NSPoint(x: 3, y: 1)); path.line(to: NSPoint(x: 11, y: 1))
+            path.line(to: NSPoint(x: 11, y: 4)); path.line(to: NSPoint(x: 3, y: 10))
+            path.line(to: NSPoint(x: 3, y: 13)); path.line(to: NSPoint(x: 11, y: 13))
+            path.line(to: NSPoint(x: 11, y: 10)); path.line(to: NSPoint(x: 3, y: 4)); path.close()
         case "rectangle":
             path.appendRoundedRect(NSRect(x: 1, y: 3, width: 12, height: 8), xRadius: 1, yRadius: 1)
         default: return

@@ -12,6 +12,8 @@ final class CaptureCoordinator {
     var onCapture: ((CGImage, Bool, CGRect?) -> Void)?
     var onCancel: (() -> Void)?
     var onError: ((Error) -> Void)?
+    var onCopyText: ((CGImage) async throws -> Bool)?
+    var onTextCopied: (() -> Void)?
     private(set) var isCapturing = false
 
     private var captureTask: Task<Void, Never>?
@@ -160,6 +162,34 @@ final class CaptureCoordinator {
                 self.finish(image, opensEditor: opensEditor)
             }
             view.onCancel = { [weak self] in self?.cancel() }
+            view.onCopyText = { [weak self, weak view] in
+                guard let self, let view, let image = view.selectedImage(), let copyText = self.onCopyText,
+                      let id = self.sessionID else { return }
+                view.dismissPrecisionControls()
+                view.setTextRecognitionState(isRecognizing: true)
+                self.captureTask = Task { [weak self, weak view] in
+                    guard let self, let view else { return }
+                    do {
+                        let copied = try await copyText(image)
+                        try Task.checkCancellation()
+                        guard self.sessionID == id else { return }
+                        if copied {
+                            self.cleanUp()
+                            self.onTextCopied?()
+                        } else {
+                            view.setTextRecognitionState(isRecognizing: false, message: L("未识别到文字"))
+                        }
+                    } catch is CancellationError {
+                        if self.sessionID == id { view.setTextRecognitionState(isRecognizing: false) }
+                    } catch let error as ExportError {
+                        guard self.sessionID == id else { return }
+                        view.setTextRecognitionState(isRecognizing: false, message: error.localizedDescription)
+                    } catch {
+                        guard self.sessionID == id else { return }
+                        view.setTextRecognitionState(isRecognizing: false, message: L("文字识别失败，请重试。"))
+                    }
+                }
+            }
             let panel = CapturePanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
                                      backing: .buffered, defer: false)
             panel.acceptsSelectionKeys = mode != .window
@@ -199,6 +229,11 @@ final class CaptureCoordinator {
         } else {
             keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self else { return event }
+                if event.modifierFlags.intersection([.command, .shift, .option, .control]) == [.command, .shift],
+                   event.charactersIgnoringModifiers?.lowercased() == "c" {
+                    if self.activeView?.canConfirm == true { self.activeView?.onCopyText?() }
+                    return nil
+                }
                 // Text fields keep their editing keys; the capture panel owns Escape.
                 if event.window?.firstResponder is NSTextView { return event }
                 switch event.keyCode {

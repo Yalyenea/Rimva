@@ -8,12 +8,15 @@ final class CaptureFeedback {
     private var dismissTask: Task<Void, Never>?
 
     func show(copied: Bool, edit: @escaping () -> Void) {
+        show(message: copied ? L("已复制") : L("已保存"), edit: edit)
+    }
+
+    func show(message: String, edit: (() -> Void)? = nil) {
         close()
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
         let panel = NSPanel(contentRect: .zero,
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
-        let message = copied ? L("已复制") : L("已保存")
         panel.title = message
         panel.level = .screenSaver
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
@@ -23,11 +26,14 @@ final class CaptureFeedback {
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.appearance = Preferences.shared.appearance.native
-        let content = FeedbackHostingView(rootView: CaptureFeedbackView(message: message, edit: { [weak self, weak panel] in
-            guard let self, let panel, self.panel === panel else { return }
-            self.close()
-            edit()
-        }, hover: { [weak self, weak panel] hovering in
+        let editAction: (() -> Void)? = edit.map { action in
+            { [weak self, weak panel] in
+                guard let self, let panel, self.panel === panel else { return }
+                self.close()
+                action()
+            }
+        }
+        let content = FeedbackHostingView(rootView: CaptureFeedbackView(message: message, edit: editAction, hover: { [weak self, weak panel] hovering in
             guard let self, let panel, self.panel === panel else { return }
             self.dismissTask?.cancel()
             if !hovering { self.scheduleDismissal() }
@@ -77,7 +83,7 @@ private final class FeedbackHostingView<Content: View>: NSHostingView<Content> {
 
 private struct CaptureFeedbackView: View {
     let message: String
-    var edit: () -> Void
+    var edit: (() -> Void)?
     var hover: (Bool) -> Void
     @ObservedObject private var preferences = Preferences.shared
 
@@ -91,7 +97,7 @@ private struct CaptureFeedbackView: View {
                     .accessibilityHidden(true)
                 Text(message)
             }
-            Button(action: edit) {
+            if let edit { Button(action: edit) {
                 HStack(spacing: 5) {
                     Image(systemName: "pencil").font(.system(size: 11, weight: .medium))
                     Text(L("编辑"))
@@ -100,6 +106,7 @@ private struct CaptureFeedbackView: View {
             .buttonStyle(ThemedActionStyle())
             .help(L("在编辑器中打开"))
             .accessibilityLabel(L("在编辑器中打开"))
+            }
         }
         .font(.system(size: 12))
         .foregroundStyle(Color(nsColor: preferences.palette.text))

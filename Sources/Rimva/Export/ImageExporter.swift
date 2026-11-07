@@ -34,6 +34,11 @@ enum ImageExporter {
         guard NSPasteboard.general.setData(data, forType: .png) else { throw ExportError.clipboard }
     }
 
+    @MainActor static func copy(text: String) throws {
+        NSPasteboard.general.clearContents()
+        guard NSPasteboard.general.setString(text, forType: .string) else { throw ExportError.clipboard }
+    }
+
     static func suggestedName() -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"

@@ -107,7 +107,12 @@ final class UIPreviewTests: XCTestCase {
         let night = assets.appendingPathComponent("Night.png")
         try ImageExporter.save(background(.dawn), to: day)
         try ImageExporter.save(background(.moon), to: night)
-        let sample = try XCTUnwrap(SampleImage.make())
+        let sample: CGImage
+        if let imagePath = ProcessInfo.processInfo.environment["RIMVA_UI_PREVIEW_IMAGE"] {
+            sample = try ImageExporter.read(URL(fileURLWithPath: imagePath))
+        } else {
+            sample = try XCTUnwrap(SampleImage.make())
+        }
         let style = BackgroundStyle(preset: .irisAbstract, padding: 32, radius: 12, backgroundRadius: 24)
 
         // A volatile domain in the XCTest process gives singletons fixed fixtures.
@@ -176,6 +181,20 @@ final class UIPreviewTests: XCTestCase {
                         let filename = "\(name)-\(suffix).png"
                         try await snapshot(view, size: size, to: output.appendingPathComponent(filename))
                         filenames.append(filename)
+                    }
+                    controller.session.isCopyingText = true
+                    try await snapshot(AnyView(EditorView(session: controller.session, controller: controller)),
+                                       size: CGSize(width: 800, height: 520),
+                                       to: output.appendingPathComponent("ocr-busy-\(suffix).png"))
+                    filenames.append("ocr-busy-\(suffix).png")
+                    controller.session.isCopyingText = false
+                    if TextSelectionOverlay.isSupported {
+                        controller.session.selectTool(.selectText)
+                        try await snapshot(AnyView(EditorView(session: controller.session, controller: controller)),
+                                           size: CGSize(width: 800, height: 520),
+                                           to: output.appendingPathComponent("select-text-\(suffix).png"))
+                        filenames.append("select-text-\(suffix).png")
+                        controller.session.selectTool(.select)
                     }
                 }
             }

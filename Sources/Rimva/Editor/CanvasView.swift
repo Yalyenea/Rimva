@@ -6,16 +6,19 @@ struct CanvasView: NSViewRepresentable {
     @ObservedObject var session: EditorSession
     var onImport: (URL) -> Void
     var onPaste: () -> Void
+    var onCopySelectedText: () -> Void
     func makeNSView(context: Context) -> EditorCanvas {
         let view = EditorCanvas(session: session)
-        view.onImport = onImport; view.onPaste = onPaste
+        view.onImport = onImport; view.onPaste = onPaste; view.onCopySelectedText = onCopySelectedText
         return view
     }
     func updateNSView(_ view: EditorCanvas, context: Context) {
         if session.tool != .text && view.textEditor != nil { view.finishTextEditing() }
         view.needsDisplay = true
         view.window?.invalidateCursorRects(for: view)
+        view.updateTextSelection()
     }
+    static func dismantleNSView(_ view: EditorCanvas, coordinator: ()) { view.stopTextSelection() }
 }
 
 @MainActor
@@ -23,6 +26,7 @@ final class EditorCanvas: NSView, NSTextViewDelegate {
     private let session: EditorSession
     var onImport: ((URL) -> Void)?
     var onPaste: (() -> Void)?
+    var onCopySelectedText: (() -> Void)?
     private var origin = CGPoint.zero
     private var scale: CGFloat = 1
     private var imageArea = CGRect.zero
@@ -43,6 +47,10 @@ final class EditorCanvas: NSView, NSTextViewDelegate {
     private var tracking: NSTrackingArea?
     private var hoveredHandle: CGPoint?
     private weak var displayedImage: CGImage?
+    private let textSelection = TextSelectionOverlay()
+    private var textSelectionTask: Task<Void, Never>?
+    private var textSelectionRevision: UInt64?
+    private var textSelectionID: UUID?
     private static let resizeCursors: [NSCursor] = [false, true].map { mirrored in
         let image = NSImage(size: NSSize(width: 20, height: 20), flipped: false) { _ in
             func point(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: mirrored ? 20 - x : x, y: y) }
@@ -65,6 +73,15 @@ final class EditorCanvas: NSView, NSTextViewDelegate {
         clipsToBounds = true
         registerForDraggedTypes([.fileURL, .png, .tiff])
         session.finishEditing = { [weak self] in self?.finishTextEditing() }
+        addSubview(textSelection.view)
+        textSelection.onSelectionChanged = { [weak self] text in
+            guard let self, let id = self.textSelectionID else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.textSelectionID == id, self.session.tool == .selectText,
+                      self.session.selectedText != text else { return }
+                self.session.selectedText = text
+            }
+        }
         setAccessibilityLabel(L("图片编辑画布"))
         setAccessibilityRole(.image)
     }
@@ -127,6 +144,59 @@ final class EditorCanvas: NSView, NSTextViewDelegate {
         if session.tool == .crop, let crop = session.pendingCrop { drawCrop(crop, context: context) }
         else if let mark = session.selected, mark.id != editingID { drawSelection(mark, context: context) }
         positionTextEditor()
+        textSelection.updateFrame(viewRect(sourceBounds))
+    }
+
+    func updateTextSelection() {
+        guard session.tool == .selectText, !session.historyShown, let image = session.image else {
+            if textSelectionRevision != nil { stopTextSelection() }
+            return
+        }
+        let revision = session.revision
+        guard textSelectionRevision != revision else { return }
+        stopTextSelection()
+        textSelectionRevision = revision
+        let id = UUID()
+        textSelectionID = id
+        let state = session.state, style = session.style
+        textSelectionTask = Task { [weak self] in
+            guard let self, !Task.isCancelled, self.textSelectionID == id,
+                  self.session.revision == revision, self.session.tool == .selectText else { return }
+            self.session.selectedText = ""
+            self.session.textSelectionLoading = true
+            do {
+                let rendered = try await Task.detached(priority: .userInitiated) {
+                    try Task.checkCancellation()
+                    return try autoreleasepool { try TextRecognition.imageForRecognition(image, state: state, style: style) }
+                }.value
+                try Task.checkCancellation()
+                let hasText = try await self.textSelection.analyze(rendered)
+                try Task.checkCancellation()
+                guard self.session.revision == revision, self.session.tool == .selectText else { return }
+                self.session.textSelectionLoading = false
+                if !hasText { self.session.notify(L("未识别到文字")) }
+            } catch is CancellationError {
+            } catch {
+                guard !Task.isCancelled, self.session.revision == revision, self.session.tool == .selectText else { return }
+                self.session.textSelectionLoading = false
+                self.session.notify(L("文字识别失败，请重试。"))
+            }
+        }
+    }
+
+    func stopTextSelection() {
+        textSelectionTask?.cancel()
+        textSelectionTask = nil
+        textSelectionRevision = nil
+        textSelectionID = nil
+        textSelection.reset()
+        // Teardown can run inside a SwiftUI update. Publish the final state afterward.
+        if session.textSelectionLoading {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.textSelectionTask == nil else { return }
+                self.session.textSelectionLoading = false
+            }
+        }
     }
 
     private func viewPoint(_ p: CGPoint) -> CGPoint {
@@ -359,6 +429,7 @@ final class EditorCanvas: NSView, NSTextViewDelegate {
     override func mouseExited(with event: NSEvent) { hoveredHandle = nil; needsDisplay = true }
 
     override func resetCursorRects() {
+        if session.tool == .selectText { addCursorRect(bounds, cursor: .arrow); return }
         addCursorRect(bounds, cursor: session.tool == .select ? .arrow : session.tool == .text ? .iBeam : .crosshair)
         if session.tool == .select {
             for mark in session.state.annotations { addCursorRect(viewRect(mark.rect), cursor: .openHand) }
@@ -378,6 +449,9 @@ final class EditorCanvas: NSView, NSTextViewDelegate {
         }
     }
     @objc func paste(_ sender: Any?) { onPaste?() }
+    @objc func copy(_ sender: Any?) {
+        if session.tool == .selectText { onCopySelectedText?() }
+    }
     @objc func undo(_ sender: Any?) { finishTextEditing(); session.undo() }
     @objc func redo(_ sender: Any?) { finishTextEditing(); session.redo() }
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { .copy }

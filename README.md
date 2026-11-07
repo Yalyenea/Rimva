@@ -25,6 +25,7 @@ Requires macOS 14 or later. Supports Apple silicon and Intel Macs.
 - 12 Rosé Pine background presets: six color palettes, each with gradient and abstract variants. Custom images, image folders, and macOS wallpapers are also supported.
 - Padding, separate screenshot and background corner radii, screenshot opacity, shadows, and light and dark backgrounds. Screenshot corners can remain transparent with the background disabled.
 - Canvas zooming, scrolling, and panning for editing long screenshots.
+- On-device text recognition, copying text from captures and images, and Live Text selection.
 - English and Simplified Chinese, system language and appearance, and Rosé Pine and Standard themes.
 - Configurable global shortcuts, automatic copying and saving, and PNG export.
 - Quiet launch at login and an optional menu bar icon.
@@ -54,7 +55,9 @@ Window capture highlights the window under the pointer, including system menu ba
 
 Region and full-screen capture show a confirmation bar. Choose Capture to apply automatic output actions, or Edit to open the editor. Escape cancels; Return captures. The bar avoids the notch, menu bar, and Dock, moving inside the selection when needed.
 
-Region capture keeps dimensions, aspect ratio, and action buttons on one row, in the order Edit → Cancel → Capture. Enter a width and height in pixels, or choose Free, 1:1, 4:3, or 16:9. Escape cancels even when a dimension field or ratio panel has focus.
+Choose Copy text (`⇧⌘C`) in the region or full-screen confirmation bar to recognize the selection, copy plain text, and return to the previous app. If no text is found, the selection stays available for adjustment and another attempt.
+
+Region capture keeps dimensions, aspect ratio, and action buttons on one row, in the order Copy text → Edit → Cancel → Capture. Enter a width and height in pixels, or choose Free, 1:1, 4:3, or 16:9. Escape cancels even when a dimension field or ratio panel has focus.
 
 Open Editor After Capture is off by default. After copying or saving, Rimva returns to the previous app and shows a compact confirmation with an Edit button styled to match the capture controls. It stays visible for four seconds. Hover to keep it visible. Choose Edit to continue working on that capture.
 
@@ -74,8 +77,13 @@ Hover over a tool to see its name and shortcut. Typing in a text field does not 
 | `R` | Rectangle | `T` | Text |
 | `N` | Number | `M` | Redact |
 | `C` | Crop | `B` | Background panel |
+| `O` | Select text | `⇧⌘C` | Copy text |
 
 Copying keeps the editor open. After editing, press `⌘↵` to copy the updated image. Use `⌘S` to save or `⇧⌘S` to save as. Closing or replacing an unsaved image prompts you to save.
+
+Choose Copy text at the top right, or press `⇧⌘C`, to recognize the current image with its crop, annotations, and redactions applied. Recognition runs on the Mac, detects languages automatically, and preserves recognized line breaks, including in long screenshots. An empty result leaves the clipboard unchanged.
+
+Press `O` to select text directly in the image, then press `⌘C` or choose Copy text in the floating bar. Press `O` again, Escape, or Done to return to editing. Image text selection requires a Mac that supports Live Text.
 
 The stacked-image icon at the top right opens capture history. It reads PNG, JPG, and JPEG files from the top level of the configured save folder and keeps local originals of new captures. An automatically saved capture appears once. Select a thumbnail to edit it in the current window, or use its Copy button to copy the original.
 

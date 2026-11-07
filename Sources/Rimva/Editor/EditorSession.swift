@@ -3,10 +3,10 @@ import Combine
 import RimvaCore
 
 enum EditorTool: String, CaseIterable, Identifiable {
-    case select, arrow, rectangle, text, number, redact, crop
+    case select, arrow, rectangle, text, number, redact, crop, selectText
     var id: String { rawValue }
-    var title: String { switch self { case .select: return L("选择"); case .arrow: return L("箭头"); case .rectangle: return L("矩形"); case .text: return L("文字"); case .number: return L("序号"); case .redact: return L("遮挡"); case .crop: return L("裁剪") } }
-    var symbol: String { switch self { case .select: return "cursorarrow"; case .arrow: return "arrow.up.right"; case .rectangle: return "rectangle"; case .text: return "textformat"; case .number: return "1.circle"; case .redact: return "eye.slash.fill"; case .crop: return "crop" } }
+    var title: String { switch self { case .select: return L("选择"); case .arrow: return L("箭头"); case .rectangle: return L("矩形"); case .text: return L("文字"); case .number: return L("序号"); case .redact: return L("遮挡"); case .crop: return L("裁剪"); case .selectText: return L("选取文字") } }
+    var symbol: String { switch self { case .select: return "cursorarrow"; case .arrow: return "arrow.up.right"; case .rectangle: return "rectangle"; case .text: return "textformat"; case .number: return "1.circle"; case .redact: return "eye.slash.fill"; case .crop: return "crop"; case .selectText: return "character.cursor.ibeam" } }
     var annotation: AnnotationKind? { AnnotationKind(rawValue: rawValue) }
     var shortcut: String {
         switch self {
@@ -17,6 +17,7 @@ enum EditorTool: String, CaseIterable, Identifiable {
         case .number: "n"
         case .redact: "m"
         case .crop: "c"
+        case .selectText: "o"
         }
     }
 }
@@ -44,6 +45,9 @@ final class EditorSession: ObservableObject {
     @Published var lineWidth: Double = 6
     @Published var fontSize: Double = 32
     @Published var toast: String?
+    @Published var isCopyingText = false
+    @Published var textSelectionLoading = false
+    @Published var selectedText = ""
     // nil fits the window; a value is displayed pixels divided by source pixels.
     @Published var zoom: CGFloat?
     @Published var displayedZoom: CGFloat = 1
@@ -87,6 +91,7 @@ final class EditorSession: ObservableObject {
     var outputSize: CGSize { guard let image else { return .zero }; return ImageRenderer.outputSize(image: image, state: state, style: style) }
 
     func load(_ image: CGImage, windowBounds: CGRect? = nil) {
+        isCopyingText = false; textSelectionLoading = false; selectedText = ""
         historyShown = false
         captureID = nil
         self.image = image
@@ -105,6 +110,8 @@ final class EditorSession: ObservableObject {
     }
 
     func releaseImage() {
+        tool = .select
+        isCopyingText = false; textSelectionLoading = false; selectedText = ""
         historyShown = false
         captureID = nil
         backgroundShown = false
@@ -164,8 +171,13 @@ final class EditorSession: ObservableObject {
         checkpoint(); state.annotations.removeAll { $0.id == selectedID }; self.selectedID = nil
     }
     func selectTool(_ value: EditorTool) {
+        guard value != .selectText || TextSelectionOverlay.isSupported else {
+            notify(L("此设备不支持图上选字。"))
+            return
+        }
         finishEditing?()
-        tool = value
+        tool = value == .selectText && tool == .selectText ? .select : value
+        selectedText = ""
         if value != .select { selectedID = nil }
         if value == .crop, let image { pendingCrop = ImageRenderer.sourceRect(image: image, state: state, style: style) }
         else { pendingCrop = nil }

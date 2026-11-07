@@ -7,7 +7,7 @@ import RimvaCore
 import UniformTypeIdentifiers
 
 @MainActor
-final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     let session = EditorSession()
     let preferences = Preferences.shared
     let hotKey: HotKey
@@ -21,6 +21,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var historyLoadTask: Task<Void, Never>?
     private var idleMemoryTask: Task<Void, Never>?
     private var captureOutputTask: Task<Void, Never>?
+    private var textCopyTask: Task<Void, Never>?
+    private var textCopyRevision: UInt64?
+    private var textCopyID: UUID?
     private var saveTask: Task<Bool, Never>?
     private var captureRevision: UInt64?
     private var confirmingClose = false
@@ -61,6 +64,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let self else { return }
                 self.editorWindow?.isDocumentEdited = self.session.hasUnsavedChanges
                 self.session.refreshClipboardStatus()
+                if self.textCopyRevision != nil, self.session.revision != self.textCopyRevision { self.cancelTextCopy() }
             }
         }
         buildMenus()
@@ -86,6 +90,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.finishCapture(image, opensEditor: opensEditor, windowBounds: bounds)
         }
         capture.onCancel = { [weak self] in self?.restoreCaptureContext(restoresFocus: NSApp.isActive) }
+        capture.onCopyText = { [weak self] image in
+            guard let self else { throw CancellationError() }
+            self.cancelTextCopy()
+            self.historyCopyTask?.cancel()
+            self.clipboardRevision &+= 1
+            let version = self.clipboardRevision
+            let boardVersion = NSPasteboard.general.changeCount
+            let text = try await TextRecognition.recognize(image)
+            try Task.checkCancellation()
+            guard self.clipboardRevision == version, NSPasteboard.general.changeCount == boardVersion else {
+                throw CancellationError()
+            }
+            guard !text.isEmpty else { return false }
+            try ImageExporter.copy(text: text)
+            return true
+        }
+        capture.onTextCopied = { [weak self] in
+            guard let self else { return }
+            self.restoreCaptureContext()
+            self.captureFeedback.show(message: L("已复制文字"))
+        }
         capture.onError = { [weak self] error in
             guard let self else { return }
             self.restoreCaptureContext(); self.preferences.refreshSystemStatus(); self.showError(error, captureFailure: true)
@@ -145,6 +170,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         _ = await saveTask?.value
         await historyImageTask?.value
         await historyCopyTask?.value
+        await textCopyTask?.value
     }
 
     private func processCapture(_ image: CGImage, windowBounds: CGRect?, revision: UInt64,
@@ -322,6 +348,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         if window === editorWindow {
+            cancelTextCopy()
             historyImageTask?.cancel()
             session.releaseImage()
         } else if window === settingsWindow { session.endInteraction() }
@@ -369,6 +396,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        cancelTextCopy()
         capture.cancel()
         historyImageTask?.cancel()
         Task {
@@ -553,7 +581,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func copyCapture(_ entry: CaptureHistory.Entry) {
+        cancelTextCopy()
         clipboardRevision &+= 1
+        let version = clipboardRevision
+        let boardVersion = NSPasteboard.general.changeCount
         historyCopyTask?.cancel()
         historyCopyTask = Task { [weak self] in
             guard let self else { return }
@@ -562,6 +593,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 try Task.checkCancellation()
                 let data = try await Task.detached(priority: .userInitiated) { try ImageExporter.png(image) }.value
                 try Task.checkCancellation()
+                guard self.clipboardRevision == version, NSPasteboard.general.changeCount == boardVersion else { return }
                 try ImageExporter.copy(png: data)
                 self.session.notify(L("已复制"))
             } catch is CancellationError {
@@ -615,7 +647,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func copyImage() {
+        cancelTextCopy()
         clipboardRevision &+= 1
+        let version = clipboardRevision
+        let boardVersion = NSPasteboard.general.changeCount
         historyCopyTask?.cancel()
         editorWindow?.makeFirstResponder(nil)
         guard let image = session.image else { return }
@@ -630,12 +665,80 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     }
                 }.value
                 try Task.checkCancellation()
+                guard self.clipboardRevision == version, NSPasteboard.general.changeCount == boardVersion else { return }
                 try ImageExporter.copy(png: data)
                 if self.session.revision == revision, self.preferences.renderAppearance == appearance { self.session.markCopied() }
                 self.session.notify(L("已复制成图，可继续编辑。"))
             } catch is CancellationError {
             } catch { if !Task.isCancelled { self.showError(error) } }
         }
+    }
+
+    func copyText() {
+        guard session.image != nil, !session.historyShown, !session.isCopyingText else { return }
+        session.finishEditing?()
+        guard let image = session.image else { return }
+        cancelTextCopy()
+        historyCopyTask?.cancel()
+        clipboardRevision &+= 1
+        let version = clipboardRevision
+        let boardVersion = NSPasteboard.general.changeCount
+        let revision = session.revision
+        let state = session.state, style = session.style
+        let id = UUID()
+        textCopyID = id
+        textCopyRevision = revision
+        session.isCopyingText = true
+        textCopyTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.textCopyID == id {
+                    self.session.isCopyingText = false
+                    self.textCopyRevision = nil
+                    self.textCopyID = nil
+                }
+            }
+            do {
+                let rendered = try await Task.detached(priority: .userInitiated) {
+                    try Task.checkCancellation()
+                    return try autoreleasepool { try TextRecognition.imageForRecognition(image, state: state, style: style) }
+                }.value
+                try Task.checkCancellation()
+                let text = try await TextRecognition.recognize(rendered)
+                try Task.checkCancellation()
+                // Preserve a newer document or clipboard action while OCR is running.
+                guard self.session.revision == revision, self.clipboardRevision == version,
+                      NSPasteboard.general.changeCount == boardVersion else { return }
+                guard !text.isEmpty else { self.session.notify(L("未识别到文字")); return }
+                try ImageExporter.copy(text: text)
+                self.session.notify(L("已复制文字"))
+            } catch is CancellationError {
+            } catch let error as ExportError {
+                if !Task.isCancelled { self.session.notify(error.localizedDescription) }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.session.notify(L("文字识别失败，请重试。"))
+            }
+        }
+    }
+
+    func copySelectedText() {
+        guard session.tool == .selectText, !session.selectedText.isEmpty else { return }
+        cancelTextCopy()
+        historyCopyTask?.cancel()
+        clipboardRevision &+= 1
+        do {
+            try ImageExporter.copy(text: session.selectedText)
+            session.notify(L("已复制文字"))
+        } catch { session.notify(error.localizedDescription) }
+    }
+
+    private func cancelTextCopy() {
+        textCopyTask?.cancel()
+        textCopyTask = nil
+        textCopyID = nil
+        textCopyRevision = nil
+        session.isCopyingText = false
     }
 
     func saveImage() { enqueueSave(chooseLocation: false) }
@@ -723,6 +826,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         file.addItem(saveAs)
         file.addItem(item("在访达中显示", action: #selector(revealAction)))
         file.addItem(item("复制成图", action: #selector(copyAction), key: "\r"))
+        let copyText = item("复制文字", action: #selector(copyTextAction), key: "c")
+        copyText.keyEquivalentModifierMask = [.command, .shift]
+        file.addItem(copyText)
         file.addItem(item("关闭窗口", action: #selector(closeAction), key: "w"))
         let fileRoot = NSMenuItem(title: L("文件"), action: nil, keyEquivalent: ""); fileRoot.submenu = file; main.addItem(fileRoot)
         let edit = NSMenu(title: L("编辑"))
@@ -787,6 +893,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func item(_ title: String, action: Selector, key: String = "") -> NSMenuItem {
         let result = NSMenuItem(title: L(title), action: action, keyEquivalent: key); result.target = self; return result
     }
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(copyTextAction) {
+            return session.image != nil && !session.historyShown && !session.isCopyingText
+                && editorWindow?.isKeyWindow == true
+        }
+        return true
+    }
     @objc private func regionAction() { startCapture(.region) }
     @objc private func captureAction() { showCaptureLauncher() }
     @objc private func scrollingAction() { startCapture(.scrolling) }
@@ -799,6 +912,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func saveAsAction() { saveImageAs() }
     @objc private func revealAction() { revealSavedImage() }
     @objc private func copyAction() { copyImage() }
+    @objc private func copyTextAction() { copyText() }
     @objc private func closeAction() { NSApp.keyWindow?.performClose(nil) }
     @objc private func quitAction() { captureLauncher.close(); capture.cancel(); NSApp.terminate(nil) }
     @objc func paste(_ sender: Any?) { pasteImage() }

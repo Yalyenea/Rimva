@@ -270,3 +270,11 @@
 "向上回滚少许以接回内容，或重新框选正文。" = "Scroll back a little to reconnect, or reselect the content.";
 "完成后可继续截取下一段。" = "Finish this capture, then start the next section.";
 "已截取首屏，滚动后将在这里显示完整长图。" = "First screen captured. Scroll to build the full image here.";
+"复制文字" = "Copy text";
+"已复制文字" = "Text copied";
+"选取文字" = "Select text";
+"正在识别文字…" = "Recognizing text…";
+"未识别到文字" = "No text found";
+"文字识别失败，请重试。" = "Text recognition failed. Try again.";
+"此设备不支持图上选字。" = "Text selection is unavailable on this device.";
+"拖选文字，按 ⌘C 复制" = "Drag to select text. Press ⌘C to copy.";

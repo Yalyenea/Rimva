@@ -53,6 +53,14 @@ final class EditorWindow: NSWindow {
             super.sendEvent(event)
             return
         }
+        if session.tool == .selectText {
+            if event.keyCode == 53 || event.charactersIgnoringModifiers?.lowercased() == "o" {
+                session.selectTool(.select)
+            } else {
+                super.sendEvent(event)
+            }
+            return
+        }
         if adjustStyle(with: event, session: session) { return }
         guard let key = event.charactersIgnoringModifiers?.lowercased() else {
             super.sendEvent(event)
@@ -104,6 +112,7 @@ struct IconButton: View {
     var active = false
     var primary = false
     var enabled = true
+    var busy = false
     var action: () -> Void
     private var help: String { shortcut.map { L("%@（%@）", title, $0) } ?? title }
     var body: some View {
@@ -112,7 +121,10 @@ struct IconButton: View {
                 hovered = false
                 action()
             } label: {
-                Image(systemName: symbol).font(.system(size: 13, weight: .regular))
+                ZStack {
+                    Image(systemName: symbol).font(.system(size: 13, weight: .regular)).opacity(busy ? 0 : 1)
+                    if busy { ProgressView().controlSize(.mini).scaleEffect(0.75) }
+                }
                     // Keep typographic SF Symbols as the same pictogram in both languages.
                     .environment(\.locale, Locale(identifier: "en"))
                     .frame(width: EditorToolbarMetrics.buttonSide, height: EditorToolbarMetrics.buttonSide)
@@ -121,7 +133,7 @@ struct IconButton: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(!enabled)
+            .disabled(!enabled || busy)
             .accessibilityLabel(title)
             .accessibilityHint(help)
         }
@@ -229,7 +241,8 @@ struct EditorView: View {
                                            open: controller.openCapture, copy: controller.copyCapture,
                                            refresh: controller.refreshCaptureHistory)
                     } else if session.image != nil {
-                        CanvasView(session: session, onImport: controller.importImage, onPaste: controller.pasteImage)
+                        CanvasView(session: session, onImport: controller.importImage, onPaste: controller.pasteImage,
+                                   onCopySelectedText: controller.copySelectedText)
                         if session.tool != .select || session.selectedID != nil { contextTools.padding(.top, 12) }
                         VStack {
                             Spacer()
@@ -288,7 +301,8 @@ struct EditorView: View {
             Color.clear.frame(width: EditorToolbarMetrics.windowControlsSpace, height: EditorToolbarMetrics.height)
             HStack(spacing: 1) {
                 ForEach(EditorTool.allCases) { tool in
-                    IconButton(title: tool.title, symbol: tool.symbol, shortcut: tool.shortcut.uppercased(), active: session.tool == tool) { session.selectTool(tool) }
+                    IconButton(title: tool.title, symbol: tool.symbol, shortcut: tool.shortcut.uppercased(), active: session.tool == tool,
+                               enabled: tool != .selectText || TextSelectionOverlay.isSupported) { session.selectTool(tool) }
                 }
             }.disabled(session.image == nil || session.historyShown)
             divider
@@ -313,6 +327,8 @@ struct EditorView: View {
                     Button(L("另存为…"), action: controller.saveImageAs)
                     Button(L("在访达中显示"), action: controller.revealSavedImage).disabled(session.savedURL == nil)
                 }
+            IconButton(title: L("复制文字"), symbol: "text.viewfinder", shortcut: "⇧⌘C", busy: session.isCopyingText,
+                       action: controller.copyText).disabled(session.image == nil || session.historyShown)
             IconButton(title: L("复制成图"), symbol: "square.on.square", shortcut: "⌘↵", primary: true, action: controller.copyImage).disabled(session.image == nil || session.historyShown)
         }.padding(.horizontal, EditorToolbarMetrics.horizontalInset).frame(height: EditorToolbarMetrics.height).background(Color.rimvaSurface)
     }
@@ -347,10 +363,32 @@ struct EditorView: View {
                 .frame(height: EditorToolbarMetrics.height)
                 .background(Color.rimvaSurface, in: RoundedRectangle(cornerRadius: 6))
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: preferences.palette.separator), lineWidth: 1))
+            } else if session.tool == .selectText {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.mini).opacity(session.textSelectionLoading ? 1 : 0)
+                        .frame(width: 14, height: 14)
+                        .accessibilityHidden(!session.textSelectionLoading)
+                    Text(session.textSelectionLoading ? L("正在识别文字…") : L("拖选文字，按 ⌘C 复制"))
+                        .foregroundStyle(Color(nsColor: preferences.palette.secondary))
+                        .lineLimit(1).frame(width: textSelectionHelpWidth, alignment: .leading)
+                    Button(L("复制文字"), action: controller.copySelectedText).buttonStyle(ThemedActionStyle())
+                        .disabled(session.selectedText.isEmpty)
+                    Button(L("完成")) { session.selectTool(.select) }.buttonStyle(ThemedActionStyle())
+                }
+                .font(.system(size: 12))
+                .padding(.horizontal, 8).frame(height: EditorToolbarMetrics.height)
+                .background(Color.rimvaSurface, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: preferences.palette.separator), lineWidth: 1))
             } else {
                 AnnotationToolbar(session: session)
             }
         }.padding(.horizontal, 12)
+    }
+    private var textSelectionHelpWidth: CGFloat {
+        // Keep Copy and Done stationary while analysis and selection change.
+        [L("正在识别文字…"), L("拖选文字，按 ⌘C 复制")].map {
+            ceil(($0 as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12)]).width)
+        }.max() ?? 0
     }
     private var emptyState: some View {
         VStack(spacing: 18) {
