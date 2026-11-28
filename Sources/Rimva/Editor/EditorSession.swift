@@ -24,7 +24,11 @@ enum EditorTool: String, CaseIterable, Identifiable {
 
 @MainActor
 final class EditorSession: ObservableObject {
-    private struct Snapshot: Equatable { var state: EditState; var style: BackgroundStyle }
+    private struct Snapshot: Equatable {
+        var state: EditState
+        var style: BackgroundStyle
+        var backgroundHidden: Bool
+    }
     private(set) var revision: UInt64 = 0
     @Published private(set) var image: CGImage? { didSet { revision &+= 1 } }
     @Published var historyShown = false
@@ -35,6 +39,11 @@ final class EditorSession: ObservableObject {
             if style != oldValue { revision &+= 1 }
             updateHistory()
             if style != Preferences.shared.defaultStyle { Preferences.shared.defaultStyle = style }
+        }
+    }
+    @Published private(set) var backgroundHidden = false {
+        didSet {
+            if backgroundHidden != oldValue { revision &+= 1; updateHistory() }
         }
     }
     @Published var tool: EditorTool = .select
@@ -79,22 +88,34 @@ final class EditorSession: ObservableObject {
             }
     }
 
-    private var snapshot: Snapshot { Snapshot(state: state, style: style) }
+    private var snapshot: Snapshot { Snapshot(state: state, style: style, backgroundHidden: backgroundHidden) }
+    var effectiveStyle: BackgroundStyle {
+        // The document override must never change the shared style or its saved default.
+        var result = style
+        if backgroundHidden { result.enabled = false }
+        return result
+    }
     private var renderedBackgroundPath: String? {
-        style.enabled && style.source == .image ? style.imagePath(for: Preferences.shared.renderAppearance) : nil
+        let style = effectiveStyle
+        return style.enabled && style.source == .image ? style.imagePath(for: Preferences.shared.renderAppearance) : nil
     }
     var hasUnsavedChanges: Bool { image != nil && (snapshot != savedSnapshot || renderedBackgroundPath != savedBackgroundPath) }
     var hasEdits: Bool { image != nil && snapshot != loadedSnapshot }
     var isInteracting: Bool { interaction != nil }
 
     var selected: Annotation? { state.annotations.first { $0.id == selectedID } }
-    var outputSize: CGSize { guard let image else { return .zero }; return ImageRenderer.outputSize(image: image, state: state, style: style) }
+    var outputSize: CGSize { guard let image else { return .zero }; return ImageRenderer.outputSize(image: image, state: state, style: effectiveStyle) }
+    private var sourceRect: CGRect? {
+        image.map { ImageRenderer.sourceRect(image: $0, state: state, style: effectiveStyle) }
+    }
+    private var hasFullCropSelection: Bool { tool == .crop && pendingCrop != nil && pendingCrop == sourceRect }
 
     func load(_ image: CGImage, windowBounds: CGRect? = nil) {
         isCopyingText = false; textSelectionLoading = false; selectedText = ""
         historyShown = false
         captureID = nil
         self.image = image
+        backgroundHidden = false
         style = Preferences.shared.defaultStyle
         state = EditState(windowBounds: windowBounds)
         tool = .select
@@ -115,6 +136,7 @@ final class EditorSession: ObservableObject {
         historyShown = false
         captureID = nil
         backgroundShown = false
+        backgroundHidden = false
         image = nil; state = EditState(); selectedID = nil; pendingCrop = nil
         savedURL = nil; savedSnapshot = nil; copiedSnapshot = nil; clipboardIsStale = false; interaction = nil
         savedBackgroundPath = nil; copiedBackgroundPath = nil
@@ -151,8 +173,26 @@ final class EditorSession: ObservableObject {
         if canUndo != undo { canUndo = undo }
         if canRedo != !future.isEmpty { canRedo = !future.isEmpty }
     }
-    func undo() { finishEditing?(); endInteraction(); guard let value = past.popLast() else { return }; future.append(snapshot); state = value.state; style = value.style; selectedID = nil; updateHistory() }
-    func redo() { finishEditing?(); endInteraction(); guard let value = future.popLast() else { return }; past.append(snapshot); state = value.state; style = value.style; selectedID = nil; updateHistory() }
+    func undo() { finishEditing?(); endInteraction(); guard let value = past.popLast() else { return }; future.append(snapshot); restore(value) }
+    func redo() { finishEditing?(); endInteraction(); guard let value = future.popLast() else { return }; past.append(snapshot); restore(value) }
+    private func restore(_ value: Snapshot) {
+        let refreshCrop = backgroundHidden != value.backgroundHidden && hasFullCropSelection
+        state = value.state
+        style = value.style
+        backgroundHidden = value.backgroundHidden
+        if refreshCrop { pendingCrop = sourceRect }
+        selectedID = nil
+        updateHistory()
+    }
+    func setBackgroundHidden(_ hidden: Bool) {
+        guard image != nil, backgroundHidden != hidden, !hidden || style.enabled else { return }
+        finishEditing?()
+        checkpoint()
+        // The untouched selection should still cover the full window when its native margins appear.
+        let refreshCrop = hasFullCropSelection
+        backgroundHidden = hidden
+        if refreshCrop { pendingCrop = sourceRect }
+    }
     func changeStyle(_ update: (inout BackgroundStyle) -> Void) {
         var next = style; update(&next)
         guard next != style else { return }
@@ -179,12 +219,11 @@ final class EditorSession: ObservableObject {
         tool = value == .selectText && tool == .selectText ? .select : value
         selectedText = ""
         if value != .select { selectedID = nil }
-        if value == .crop, let image { pendingCrop = ImageRenderer.sourceRect(image: image, state: state, style: style) }
-        else { pendingCrop = nil }
+        pendingCrop = value == .crop ? sourceRect : nil
     }
     func applyCrop() {
-        guard let image, let pendingCrop, pendingCrop.width >= 2, pendingCrop.height >= 2 else { return }
-        if pendingCrop.integral == ImageRenderer.sourceRect(image: image, state: state, style: style) {
+        guard let sourceRect, let pendingCrop, pendingCrop.width >= 2, pendingCrop.height >= 2 else { return }
+        if pendingCrop.integral == sourceRect {
             self.pendingCrop = nil; tool = .select; return
         }
         checkpoint(); state.crop = pendingCrop.integral; self.pendingCrop = nil; tool = .select

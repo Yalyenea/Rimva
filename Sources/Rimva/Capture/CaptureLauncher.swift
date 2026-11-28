@@ -19,11 +19,15 @@ final class CaptureLauncher: NSObject {
     func show(on screen: NSScreen?, openSettings: @escaping () -> Void, openEditor: @escaping () -> Void,
               choose: @escaping (CaptureMode) -> Void) throws {
         close()
-        try keys.start([18, 19, 20, 21, 23, 22, 83, 84, 85, 86, 87, 88, 36, 76, 53]) { [weak self] in self?.handleShortcut($0) }
+        try keys.start([18, 19, 20, 21, 23, 22, 26, 83, 84, 85, 86, 87, 88, 89, 36, 76, 53]) { [weak self] in
+            self?.handleShortcut($0)
+        }
         self.choose = choose
         self.openEditor = openEditor
         self.openSettings = openSettings
-        let size = NSSize(width: 706, height: 104)
+        let target = screen ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
+        let visibleFrame = target?.visibleFrame
+        let size = NSSize(width: min(844, visibleFrame?.width ?? 844), height: 104)
         let panel = LauncherPanel(contentRect: NSRect(origin: .zero, size: size),
                                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false
@@ -41,8 +45,7 @@ final class CaptureLauncher: NSObject {
                                           openEditor: { [weak self] in self?.edit() },
                                           openSettings: { [weak self] in self?.settings() })
         panel.contentView = NSHostingView(rootView: content.ignoresSafeArea())
-        let target = screen ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
-        if let visibleFrame = target?.visibleFrame {
+        if let visibleFrame {
             panel.setFrameOrigin(NSPoint(x: visibleFrame.midX - size.width / 2, y: visibleFrame.midY - size.height / 2))
         } else {
             panel.center()
@@ -112,6 +115,7 @@ final class CaptureLauncher: NSObject {
         case 21, 86: select(.fullScreen)
         case 23, 87: edit()
         case 22, 88: settings()
+        case 26, 89: select(.recording)
         default: break
         }
     }
@@ -155,6 +159,7 @@ private struct CaptureLauncherView: View {
             option(L("长截屏"), icon: "arrow.down.to.line.compact", key: "2") { choose(.scrolling) }
             option(L("窗口截图"), icon: "macwindow", key: "3") { choose(.window) }
             option(L("全屏截图"), icon: "rectangle.dashed", key: "4") { choose(.fullScreen) }
+            option(L("录屏入口"), icon: "record.circle", key: "7") { choose(.recording) }
             VStack(spacing: 6) {
                 Button(action: openEditor) {
                     HStack(spacing: 6) {

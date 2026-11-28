@@ -74,10 +74,10 @@ struct KeyCombination: Codable, Equatable {
 
 enum ShortcutAction: UInt32, CaseIterable, Identifiable {
     case area = 1, window = 2, fullScreen = 3
-    case launcher = 4, scrolling = 5
+    case launcher = 4, scrolling = 5, recording = 6
 
     // Presentation order is independent of the persistent Carbon action IDs.
-    static var allCases: [ShortcutAction] { [.launcher, .area, .window, .fullScreen, .scrolling] }
+    static var allCases: [ShortcutAction] { [.launcher, .area, .window, .fullScreen, .scrolling, .recording] }
 
     var id: UInt32 { rawValue }
     var title: String {
@@ -87,6 +87,7 @@ enum ShortcutAction: UInt32, CaseIterable, Identifiable {
         case .fullScreen: return L("全屏截图")
         case .launcher: return L("截图入口")
         case .scrolling: return L("长截屏")
+        case .recording: return L("屏幕录制")
         }
     }
 
@@ -98,6 +99,7 @@ enum ShortcutAction: UInt32, CaseIterable, Identifiable {
         case .fullScreen: return "captureShortcut.fullScreen"
         case .launcher: return "captureShortcut.launcher"
         case .scrolling: return "captureShortcut.scrolling"
+        case .recording: return "captureShortcut.recording"
         }
     }
 }

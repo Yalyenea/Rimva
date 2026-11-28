@@ -12,7 +12,7 @@ struct BackgroundStyleControls: View {
     var body: some View {
         VStack(spacing: 8) {
             HStack(spacing: 20) {
-                toggleRow(L("背景"), isOn: $style.enabled)
+                toggleRow(compact ? L("默认背景") : L("背景"), isOn: $style.enabled)
                 toggleRow(compact ? L("自动切换") : L("跟随外观"), isOn: $style.followsAppearance)
                     .disabled(!style.enabled).help(L("跟随外观"))
             }

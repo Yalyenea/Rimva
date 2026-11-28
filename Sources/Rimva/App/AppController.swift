@@ -15,6 +15,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private let capture = CaptureCoordinator()
     private let captureLauncher = CaptureLauncher()
     private let captureFeedback = CaptureFeedback()
+    private let captureTransition = CaptureTransition()
     private var latestCapture: CaptureHistory.Entry?
     private var historyImageTask: Task<Void, Never>?
     private var historyCopyTask: Task<Void, Never>?
@@ -35,6 +36,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private var statusItem: NSStatusItem?
     private var languageSubscription: AnyCancellable?
     private var menuBarSubscription: AnyCancellable?
+    private var shortcutSubscription: AnyCancellable?
     private var themeSubscription: AnyCancellable?
     private var documentSubscription: AnyCancellable?
     private weak var captureKeyWindow: NSWindow?
@@ -86,8 +88,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         menuBarSubscription = preferences.$hidesMenuBarIcon.removeDuplicates().sink { [weak self] hidden in
             self?.updateStatusItem(hidden: hidden)
         }
-        capture.onCapture = { [weak self] image, opensEditor, bounds in
-            self?.finishCapture(image, opensEditor: opensEditor, windowBounds: bounds)
+        shortcutSubscription = hotKey.$combinations.dropFirst().sink { [weak self] combinations in
+            self?.updateStatusMenuShortcuts(combinations)
+        }
+        capture.onCapture = { [weak self] image, opensEditor, bounds, sourceFrame in
+            self?.finishCapture(image, opensEditor: opensEditor, windowBounds: bounds, sourceFrame: sourceFrame)
+        }
+        capture.onRecordingEnd = { [weak self] result in
+            guard let self else { return }
+            self.restoreCaptureContext()
+            switch result {
+            case .success(.some): self.captureFeedback.show(message: L("已保存"))
+            case .success(.none): break
+            case .failure(let error): self.showError(error)
+            }
         }
         capture.onCancel = { [weak self] in self?.restoreCaptureContext(restoresFocus: NSApp.isActive) }
         capture.onCopyText = { [weak self] image in
@@ -117,6 +131,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
         hotKey.onTrigger = { [weak self] action in
             guard let self else { return }
+            if self.capture.isRecording {
+                if action == .recording { self.capture.stopRecording() }
+                return
+            }
             // The same global key must also release an unfinished or hidden capture.
             if self.capture.isCapturing { self.capture.cancel(); return }
             let mode: CaptureMode
@@ -126,6 +144,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             case .window: mode = .window
             case .fullScreen: mode = .fullScreen
             case .scrolling: mode = .scrolling
+            case .recording: mode = .recording
             }
             self.startCapture(mode)
         }
@@ -143,7 +162,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     func finishCapture(_ image: CGImage, opensEditor: Bool = false, windowBounds: CGRect? = nil,
-                       expectedRevision: UInt64? = nil) {
+                       expectedRevision: UInt64? = nil, sourceFrame: CGRect? = nil) {
         historyImageTask?.cancel()
         historyCopyTask?.cancel()
         let revision = expectedRevision ?? captureRevision ?? session.revision
@@ -161,7 +180,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             await previous?.value
             await self.processCapture(image, windowBounds: windowBounds, revision: revision,
                                       style: style, appearance: appearance, copy: copy, save: save,
-                                      folder: folder, open: open, clipboardVersion: clipboardVersion)
+                                      folder: folder, open: open, clipboardVersion: clipboardVersion, sourceFrame: sourceFrame)
         }
     }
 
@@ -175,7 +194,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     private func processCapture(_ image: CGImage, windowBounds: CGRect?, revision: UInt64,
                                 style: RimvaCore.BackgroundStyle, appearance: RenderAppearance,
-                                copy: Bool, save: Bool, folder: URL, open: Bool, clipboardVersion: UInt64) async {
+                                copy: Bool, save: Bool, folder: URL, open: Bool, clipboardVersion: UInt64,
+                                sourceFrame: CGRect?) async {
         var outputError: Error?
         var copied = false
         var saved = false
@@ -227,6 +247,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             clearCaptureContext()
             showEditor()
             if let outputError { showError(outputError) }
+            else if let sourceFrame { animateCapture(image, from: sourceFrame, windowBounds: windowBounds) }
         } else {
             // A completed quick capture must not prompt to save again on the next capture.
             session.releaseImage()
@@ -290,6 +311,39 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
     }
 
+    private func animateCapture(_ image: CGImage, from sourceFrame: CGRect, windowBounds: CGRect?) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let revision = session.revision
+        // Wait for SwiftUI to lay out the new image before measuring its AppKit canvas.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.session.revision == revision, !self.capture.isCapturing,
+                  let window = self.editorWindow, window.isVisible, let content = window.contentView,
+                  let canvas = self.findEditorCanvas(in: content) else { return }
+            canvas.needsDisplay = true
+            window.displayIfNeeded()
+            let style = self.session.effectiveStyle
+            let crop = ImageRenderer.sourceRect(image: image, state: self.session.state, style: style)
+            let fullImage = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+            guard let preview = crop == fullImage ? image : image.cropping(to: crop) else { return }
+            var source = sourceFrame
+            if let windowBounds, !windowBounds.isEmpty {
+                // The selected window frame omits the shadow. Map the visible crop
+                // into screen coordinates so transparent margins can travel with it.
+                let xScale = sourceFrame.width / windowBounds.width
+                let yScale = sourceFrame.height / windowBounds.height
+                source = CGRect(x: sourceFrame.minX + (crop.minX - windowBounds.minX) * xScale,
+                                y: sourceFrame.minY + (windowBounds.maxY - crop.maxY) * yScale,
+                                width: crop.width * xScale, height: crop.height * yScale)
+            }
+            self.captureTransition.play(image: preview, from: source, to: canvas)
+        }
+    }
+
+    private func findEditorCanvas(in view: NSView) -> EditorCanvas? {
+        if let canvas = view as? EditorCanvas { return canvas }
+        return view.subviews.lazy.compactMap { self.findEditorCanvas(in: $0) }.first
+    }
+
     func showSettings() {
         idleMemoryTask?.cancel()
         captureLauncher.close()
@@ -348,6 +402,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         if window === editorWindow {
+            captureTransition.cancel()
             cancelTextCopy()
             historyImageTask?.cancel()
             session.releaseImage()
@@ -396,6 +451,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Keep the only copy of a recording available until it is saved or explicitly discarded.
+        if capture.isRecording {
+            if NSApp.modalWindow == nil {
+                let alert = NSAlert()
+                alert.messageText = L("录屏尚未保存")
+                alert.informativeText = L("请先保存或取消录屏，再退出 Rimva。")
+                alert.addButton(withTitle: L("关闭"))
+                alert.runModal()
+            }
+            return .terminateCancel
+        }
+        captureLauncher.close()
         cancelTextCopy()
         capture.cancel()
         historyImageTask?.cancel()
@@ -458,12 +525,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func startCapture(_ mode: CaptureMode) {
         idleMemoryTask?.cancel()
         guard !capture.isCapturing, NSApp.modalWindow == nil else { return }
+        captureTransition.cancel()
         captureLauncher.close()
         captureFeedback.close()
         let previous = NSWorkspace.shared.frontmostApplication
         Task {
             await captureOutputTask?.value
-            guard await confirmDiscard(), !capture.isCapturing else { return }
+            if mode != .recording, !(await confirmDiscard()) { return }
+            guard !capture.isCapturing else { return }
             captureRevision = session.revision
             previousApplication = previous
             captureKeyWindow = NSApp.keyWindow
@@ -654,7 +723,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         historyCopyTask?.cancel()
         editorWindow?.makeFirstResponder(nil)
         guard let image = session.image else { return }
-        let state = session.state, style = session.style
+        let state = session.state, style = session.effectiveStyle
         let appearance = preferences.renderAppearance
         let revision = session.revision
         historyCopyTask = Task {
@@ -684,7 +753,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let version = clipboardRevision
         let boardVersion = NSPasteboard.general.changeCount
         let revision = session.revision
-        let state = session.state, style = session.style
+        let state = session.state, style = session.effectiveStyle
         let id = UUID()
         textCopyID = id
         textCopyRevision = revision
@@ -763,7 +832,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             url = chosen
         }
         guard let image = session.image else { return Task { false } }
-        let state = session.state, style = session.style
+        let state = session.state, style = session.effectiveStyle
         let appearance = preferences.renderAppearance
         let revision = session.revision
         // Freeze each request before waiting. Confirmation saves share this same queue.
@@ -813,11 +882,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         app.addItem(item("退出 Rimva", action: #selector(quitAction), key: "q"))
         let appRoot = NSMenuItem(); appRoot.submenu = app; main.addItem(appRoot)
         let file = NSMenu(title: L("文件"))
-        file.addItem(item("截图入口", action: #selector(captureAction)))
-        file.addItem(item("区域截图", action: #selector(regionAction)))
-        file.addItem(item("窗口截图", action: #selector(windowAction)))
-        file.addItem(item("全屏截图", action: #selector(fullScreenAction)))
-        file.addItem(item("长截屏", action: #selector(scrollingAction)))
+        addCaptureMenuItems(to: file)
         file.addItem(.separator())
         file.addItem(item("导入图片…", action: #selector(importAction), key: "o"))
         file.addItem(item("保存 PNG", action: #selector(saveAction), key: "s"))
@@ -855,11 +920,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let status = statusItem ?? NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         status.button?.image = Self.statusImage
         let menu = NSMenu()
-        menu.addItem(item("截图入口", action: #selector(captureAction)))
-        menu.addItem(item("区域截图", action: #selector(regionAction)))
-        menu.addItem(item("窗口截图", action: #selector(windowAction)))
-        menu.addItem(item("全屏截图", action: #selector(fullScreenAction)))
-        menu.addItem(item("长截屏", action: #selector(scrollingAction)))
+        addCaptureMenuItems(to: menu)
         menu.addItem(.separator())
         menu.addItem(item("导入图片…", action: #selector(importAction)))
         menu.addItem(item("打开编辑器", action: #selector(editorAction)))
@@ -867,6 +928,35 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         menu.addItem(.separator())
         menu.addItem(item("退出 Rimva", action: #selector(quitAction)))
         status.menu = menu; statusItem = status
+        updateStatusMenuShortcuts(hotKey.combinations)
+    }
+
+    private func addCaptureMenuItems(to menu: NSMenu) {
+        for shortcut in ShortcutAction.allCases {
+            let action: Selector
+            switch shortcut {
+            case .launcher: action = #selector(captureAction)
+            case .area: action = #selector(regionAction)
+            case .window: action = #selector(windowAction)
+            case .fullScreen: action = #selector(fullScreenAction)
+            case .scrolling: action = #selector(scrollingAction)
+            case .recording: action = #selector(recordingAction)
+            }
+            let entry = NSMenuItem(title: shortcut.title, action: action, keyEquivalent: "")
+            entry.target = self
+            entry.tag = Int(shortcut.id)
+            menu.addItem(entry)
+        }
+    }
+
+    private func updateStatusMenuShortcuts(_ combinations: [ShortcutAction: KeyCombination]) {
+        guard let menu = statusItem?.menu else { return }
+        for shortcut in ShortcutAction.allCases {
+            // The badge renders in the native menu without creating a second keyboard action.
+            menu.item(withTag: Int(shortcut.id))?.badge = combinations[shortcut].map {
+                NSMenuItemBadge(string: $0.label)
+            }
+        }
     }
 
     // Menu bar counterpart of AppIcon.icon: selection corners around a card.
@@ -905,6 +995,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     @objc private func scrollingAction() { startCapture(.scrolling) }
     @objc private func windowAction() { startCapture(.window) }
     @objc private func fullScreenAction() { startCapture(.fullScreen) }
+    @objc private func recordingAction() { startCapture(.recording) }
     @objc private func editorAction() { showEditor() }
     @objc private func settingsAction() { showSettings() }
     @objc private func importAction() { chooseImage() }
@@ -914,7 +1005,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     @objc private func copyAction() { copyImage() }
     @objc private func copyTextAction() { copyText() }
     @objc private func closeAction() { NSApp.keyWindow?.performClose(nil) }
-    @objc private func quitAction() { captureLauncher.close(); capture.cancel(); NSApp.terminate(nil) }
+    @objc private func quitAction() { NSApp.terminate(nil) }
     @objc func paste(_ sender: Any?) { pasteImage() }
     @objc func undo(_ sender: Any?) { session.undo() }
     @objc func redo(_ sender: Any?) { session.redo() }

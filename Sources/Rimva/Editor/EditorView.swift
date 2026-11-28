@@ -80,7 +80,7 @@ final class EditorWindow: NSWindow {
         // Physical key codes also recognize Shift-minus, which types an underscore.
         switch Int(event.keyCode) {
         case kVK_UpArrow, kVK_DownArrow:
-            guard session.style.enabled else { return true }
+            guard session.effectiveStyle.enabled else { return true }
             let padding = session.style.padding
             // Move toward the next preset without rounding or changing existing saved values on load.
             let next = Int(event.keyCode) == kVK_UpArrow
@@ -316,6 +316,12 @@ struct EditorView: View {
                 }), attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
                     BackgroundPopover(session: session)
                 }
+            IconButton(title: session.backgroundHidden ? L("恢复当前图片的背景") : L("隐藏当前图片的背景"),
+                       symbol: session.effectiveStyle.enabled ? "eye" : "eye.slash",
+                       active: session.backgroundHidden,
+                       enabled: session.image != nil && !session.historyShown && (session.style.enabled || session.backgroundHidden)) {
+                session.setBackgroundHidden(!session.backgroundHidden)
+            }
             WindowDragArea().frame(minWidth: 12, maxWidth: .infinity, maxHeight: .infinity)
             IconButton(title: L("截图记录"), symbol: "photo.stack", active: session.historyShown) {
                 controller.setHistoryShown(!session.historyShown)

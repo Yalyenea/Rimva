@@ -127,15 +127,16 @@ final class EditorCanvas: NSView, NSTextViewDelegate {
         pan.y = min(vertical, max(-vertical, pan.y))
         origin = CGPoint(x: (bounds.width - size.width * scale) / 2 + pan.x,
                          y: top + (available.height - size.height * scale) / 2 + pan.y)
-        cropOrigin = ImageRenderer.sourceRect(image: image, state: session.state, style: session.style).origin
-        imageArea = ImageRenderer.contentRect(image: image, state: session.state, style: session.style)
+        let style = session.effectiveStyle
+        cropOrigin = ImageRenderer.sourceRect(image: image, state: session.state, style: style).origin
+        imageArea = ImageRenderer.contentRect(image: image, state: session.state, style: style)
         context.saveGState()
         context.translateBy(x: origin.x, y: origin.y)
         context.scaleBy(x: scale, y: scale)
         var visibleState = session.state
         if let editingID { visibleState.annotations.removeAll { $0.id == editingID } }
         let appearance: RenderAppearance = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light
-        do { try ImageRenderer.draw(image: image, state: visibleState, style: session.style, appearance: appearance, in: context) }
+        do { try ImageRenderer.draw(image: image, state: visibleState, style: style, appearance: appearance, in: context) }
         catch {
             let message = error.localizedDescription
             if renderingError != message { renderingError = message; DispatchQueue.main.async { [weak self] in self?.session.notify(message) } }
@@ -158,7 +159,7 @@ final class EditorCanvas: NSView, NSTextViewDelegate {
         textSelectionRevision = revision
         let id = UUID()
         textSelectionID = id
-        let state = session.state, style = session.style
+        let state = session.state, style = session.effectiveStyle
         textSelectionTask = Task { [weak self] in
             guard let self, !Task.isCancelled, self.textSelectionID == id,
                   self.session.revision == revision, self.session.tool == .selectText else { return }
@@ -208,9 +209,16 @@ final class EditorCanvas: NSView, NSTextViewDelegate {
                 y: (p.y - origin.y) / scale - imageArea.minY + cropOrigin.y)
     }
     private func viewRect(_ rect: CGRect) -> CGRect { CGRect(origin: viewPoint(rect.origin), size: CGSize(width: rect.width * scale, height: rect.height * scale)) }
+    var captureTransitionFrame: CGRect? {
+        guard let window, let image = session.image, displayedImage === image else { return nil }
+        let rect = viewRect(sourceBounds)
+        guard bounds.contains(rect) else { return nil }
+        return window.convertToScreen(convert(rect, to: nil))
+    }
+
     private var sourceBounds: CGRect {
         guard let image = session.image else { return .zero }
-        return ImageRenderer.sourceRect(image: image, state: session.state, style: session.style)
+        return ImageRenderer.sourceRect(image: image, state: session.state, style: session.effectiveStyle)
     }
     private func clamped(_ p: CGPoint) -> CGPoint {
         CGPoint(x: min(sourceBounds.maxX, max(sourceBounds.minX, p.x)), y: min(sourceBounds.maxY, max(sourceBounds.minY, p.y)))

@@ -21,6 +21,7 @@ Requires macOS 14 or later. Supports Apple silicon and Intel Macs.
 ## Features
 
 - Region, window, full-screen, and scrolling capture.
+- Screen recording with MP4 and GIF export.
 - Arrows, rectangles, text, numbered steps, solid redactions, cropping, undo, and redo.
 - 12 Rosé Pine background presets: six color palettes, each with gradient and abstract variants. Custom images, image folders, and macOS wallpapers are also supported.
 - Padding, separate screenshot and background corner radii, screenshot opacity, shadows, and light and dark backgrounds. Screenshot corners can remain transparent with the background disabled.
@@ -30,7 +31,7 @@ Requires macOS 14 or later. Supports Apple silicon and Intel Macs.
 - Configurable global shortcuts, automatic copying and saving, and PNG export.
 - Quiet launch at login and an optional menu bar icon.
 
-The editor's background button opens a floating panel. It shares styles with Settings, so changes stay in sync. Padding sets the image margins directly.
+The editor's background button opens a floating panel. It shares styles with Settings, so changes stay in sync. The eye button beside it hides or restores the background for the current image. Padding sets the image margins directly.
 
 The padding slider marks 0, 32, 64, 96, 128, and 160 px, while dragging accepts every integer value. In the editor, `⇧↑` / `⇧↓` moves between padding marks; `⇧+` / `⇧−` adjusts screenshot corners by 1 px.
 
@@ -46,18 +47,25 @@ Press `⌃⌥S` to open the capture launcher, then choose a mode:
 | `4` | Full-screen capture |
 | `5` | Open editor |
 | `6` | Open settings |
+| `7` | Record a screen region |
 
-You can also click the launcher controls. The launcher stays above other windows; the editor and settings buttons are stacked at the right.
+You can also click the launcher controls. The launcher stays above other windows; the editor and settings buttons are stacked at the right. The Rimva menu bar menu shows the current global shortcuts beside their actions.
 
-Press the capture shortcut again to cancel an active capture. Switching to another app cancels region or window selection.
+Press the capture shortcut again to cancel the selection. Switching to another app cancels region or window selection.
 
 Window capture highlights the window under the pointer, including system menu bar popovers. Click or press Return to capture its native corners, transparency, and shadow. The launcher and window selector preserve the current window's focus so system popovers can stay open. Press Space to switch between region and window modes.
 
 Region and full-screen capture show a confirmation bar. Choose Capture to apply automatic output actions, or Edit to open the editor. Escape cancels; Return captures. The bar avoids the notch, menu bar, and Dock, moving inside the selection when needed.
 
+When a capture opens the editor directly, the captured image moves into the canvas unless Reduce Motion is enabled in macOS.
+
 Choose Copy text (`⇧⌘C`) in the region or full-screen confirmation bar to recognize the selection, copy plain text, and return to the previous app. If no text is found, the selection stays available for adjustment and another attempt.
 
 Region capture keeps dimensions, aspect ratio, and action buttons on one row, in the order Copy text → Edit → Cancel → Capture. Enter a width and height in pixels, or choose Free, 1:1, 4:3, or 16:9. Escape cancels even when a dimension field or ratio panel has focus.
+
+To select interface elements in region capture, grant Accessibility access under Settings → Capture → Detect interface elements. Hover to highlight an element, click to select it, or drag to draw an area.
+
+To record, press `⌃⌥S` → `7`, drag to select an area, then choose Record. Choose Stop on the floating toolbar, then pick MP4 or GIF in the save dialog. Screen recordings are silent.
 
 Open Editor After Capture is off by default. After copying or saving, Rimva returns to the previous app and shows a compact confirmation with an Edit button styled to match the capture controls. It stays visible for four seconds. Hover to keep it visible. Choose Edit to continue working on that capture.
 

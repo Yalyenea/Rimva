@@ -4,17 +4,19 @@ import RimvaCore
 
 @MainActor
 enum CaptureMode {
-    case region, window, fullScreen, scrolling
+    case region, window, fullScreen, scrolling, recording
 }
 
 @MainActor
 final class CaptureCoordinator {
-    var onCapture: ((CGImage, Bool, CGRect?) -> Void)?
+    var onCapture: ((CGImage, Bool, CGRect?, CGRect?) -> Void)?
+    var onRecordingEnd: ((Result<URL?, Error>) -> Void)?
     var onCancel: (() -> Void)?
     var onError: ((Error) -> Void)?
     var onCopyText: ((CGImage) async throws -> Bool)?
     var onTextCopied: (() -> Void)?
     private(set) var isCapturing = false
+    var isRecording: Bool { recordingSession != nil }
 
     private var captureTask: Task<Void, Never>?
     private var sessionID: UUID?
@@ -27,6 +29,7 @@ final class CaptureCoordinator {
     private var mode: CaptureMode = .region
     private weak var activeView: CaptureSelectionView?
     private var scrollingSession: ScrollingCaptureSession?
+    private var recordingSession: ScreenRecordingSession?
     private var includesCursor = false
 
     static var permissionGranted: Bool { CGPreflightScreenCaptureAccess() }
@@ -97,6 +100,11 @@ final class CaptureCoordinator {
 
     func cancel() {
         guard isCapturing else { return }
+        if let recordingSession {
+            // Keep this capture busy until the stream and temporary output are closed.
+            recordingSession.cancel()
+            return
+        }
         cleanUp()
         onCancel?()
     }
@@ -107,6 +115,8 @@ final class CaptureCoordinator {
         cancel()
     }
 
+    func stopRecording() { recordingSession?.stop() }
+
     static func isSelectableWindow(layer: Int, frame: CGRect, ownerPID: pid_t?) -> Bool {
         layer >= 0 && layer < Int(CGWindowLevelForKey(.screenSaverWindow))
             && frame.width.isFinite && frame.height.isFinite && frame.width >= 24 && frame.height >= 24
@@ -115,6 +125,7 @@ final class CaptureCoordinator {
 
     private func showSelection(_ snapshots: [(NSScreen, CGImage?)], windows: [SCWindow]) throws {
         let primaryTop = NSScreen.screens.first?.frame.maxY ?? 0
+        let recognizesElements = mode == .region && CaptureElementLookup.permissionGranted
         // The Core Graphics list supplies front-to-back order; ScreenCaptureKit does not promise an order.
         let orderedIDs = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? [])
             .compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value }
@@ -124,12 +135,26 @@ final class CaptureCoordinator {
                                                     ownerPID: $0.owningApplication?.processID)
         }.sorted { (rank[$0.windowID] ?? Int.max) < (rank[$1.windowID] ?? Int.max) }
         for (screen, image) in snapshots {
-            let windowRects = selectable.map { window in
-                let global = NSRect(x: window.frame.minX, y: primaryTop - window.frame.maxY,
-                                    width: window.frame.width, height: window.frame.height)
-                return global.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
+            let screenLeft = screen.frame.minX
+            let screenBottomFromTop = primaryTop - screen.frame.minY
+            // ScreenCaptureKit and AX count down from the primary display's top;
+            // the overlay counts up from its own display's bottom.
+            func overlayRect(_ rect: CGRect) -> NSRect {
+                NSRect(x: rect.minX - screenLeft, y: screenBottomFromTop - rect.maxY,
+                       width: rect.width, height: rect.height)
             }
+            let windowRects = selectable.map { overlayRect($0.frame) }
             let view = CaptureSelectionView(image: image, size: screen.frame.size, windowRects: windowRects)
+            if recognizesElements {
+                view.elementLookup = { index, localPoint, completion in
+                    let window = selectable[index]
+                    guard let processID = window.owningApplication?.processID else { completion(nil); return }
+                    let point = CGPoint(x: screenLeft + localPoint.x, y: screenBottomFromTop - localPoint.y)
+                    CaptureElementLookup.shared.find(in: .init(processID: processID, frame: window.frame), at: point) {
+                        completion($0.map(overlayRect))
+                    }
+                }
+            }
             // visibleFrame excludes the menu bar and Dock; safeAreaInsets also covers the notch
             // when the menu bar is hidden. Convert global screen coordinates to this overlay.
             let insets = screen.safeAreaInsets
@@ -140,6 +165,7 @@ final class CaptureCoordinator {
                 .offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
             view.isWindowMode = mode == .window
             view.isScrollingMode = mode == .scrolling
+            view.isRecordingMode = mode == .recording
             view.isFullScreenMode = mode == .fullScreen
             view.onActivate = { [weak self, weak view] in
                 guard let self, let view else { return }
@@ -158,8 +184,14 @@ final class CaptureCoordinator {
                     self.beginScrolling(screen: screen, region: region)
                     return
                 }
+                if self.mode == .recording {
+                    guard view.canConfirm, let region = view.selectedRect else { NSSound.beep(); return }
+                    self.beginRecording(screen: screen, region: region)
+                    return
+                }
                 guard let image = view.selectedImage() else { NSSound.beep(); return }
-                self.finish(image, opensEditor: opensEditor)
+                let frame = view.selectedRect?.offsetBy(dx: screen.frame.minX, dy: screen.frame.minY)
+                self.finish(image, opensEditor: opensEditor, sourceFrame: frame)
             }
             view.onCancel = { [weak self] in self?.cancel() }
             view.onCopyText = { [weak self, weak view] in
@@ -229,7 +261,8 @@ final class CaptureCoordinator {
         } else {
             keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self else { return event }
-                if event.modifierFlags.intersection([.command, .shift, .option, .control]) == [.command, .shift],
+                if self.mode != .recording,
+                   event.modifierFlags.intersection([.command, .shift, .option, .control]) == [.command, .shift],
                    event.charactersIgnoringModifiers?.lowercased() == "c" {
                     if self.activeView?.canConfirm == true { self.activeView?.onCopyText?() }
                     return nil
@@ -242,7 +275,7 @@ final class CaptureCoordinator {
                     else { NSSound.beep() }
                     return nil
                 case 49:
-                    guard self.mode != .scrolling, self.mode != .fullScreen else { return nil }
+                    guard self.mode == .region else { return nil }
                     self.switchMode()
                     return nil
                 default: return event
@@ -252,7 +285,7 @@ final class CaptureCoordinator {
         let selectionID = sessionID
         screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.sessionID == selectionID else { return }
+                guard let self, self.sessionID == selectionID, self.recordingSession == nil else { return }
                 self.cancel()
             }
         }
@@ -260,7 +293,7 @@ final class CaptureCoordinator {
         for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
             workspaceObservers.append(workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    guard let self, self.sessionID == selectionID else { return }
+                    guard let self, self.sessionID == selectionID, self.recordingSession == nil else { return }
                     if name == NSWorkspace.activeSpaceDidChangeNotification { self.cancel() }
                     else { self.cancelSelection() }
                 }
@@ -273,7 +306,7 @@ final class CaptureCoordinator {
                 panel.makeKey()
                 panel.makeFirstResponder(view)
             }
-            view.updateWindowSelection(at: view.convert(panel.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil))
+            view.updateHoverSelection(at: view.convert(panel.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil))
         }
     }
 
@@ -286,6 +319,8 @@ final class CaptureCoordinator {
 
     private func captureWindow(_ window: SCWindow, opensEditor: Bool) {
         guard let id = sessionID else { return }
+        let sourceFrame = CGRect(x: window.frame.minX, y: (NSScreen.screens.first?.frame.maxY ?? 0) - window.frame.maxY,
+                                 width: window.frame.width, height: window.frame.height)
         closeSelection()
         captureTask = Task { [weak self] in
             guard let self else { return }
@@ -293,7 +328,7 @@ final class CaptureCoordinator {
                 let result = try await NativeWindowCapture.capture(of: window.windowID, includesCursor: self.includesCursor)
                 try Task.checkCancellation()
                 guard self.sessionID == id else { return }
-                self.finish(result.image, opensEditor: opensEditor, windowBounds: result.windowBounds)
+                self.finish(result.image, opensEditor: opensEditor, windowBounds: result.windowBounds, sourceFrame: sourceFrame)
             } catch is CancellationError {
                 // Cancellation already released the capture session.
             } catch {
@@ -304,9 +339,9 @@ final class CaptureCoordinator {
         }
     }
 
-    private func finish(_ image: CGImage, opensEditor: Bool = false, windowBounds: CGRect? = nil) {
+    private func finish(_ image: CGImage, opensEditor: Bool = false, windowBounds: CGRect? = nil, sourceFrame: CGRect? = nil) {
         cleanUp()
-        onCapture?(image, opensEditor, windowBounds)
+        onCapture?(image, opensEditor, windowBounds, sourceFrame)
     }
 
     private func beginScrolling(screen: NSScreen, region: NSRect) {
@@ -318,7 +353,10 @@ final class CaptureCoordinator {
         // Closing the nonactivating selector restores the content's focus without
         // activating its application (which can switch to another Space).
         let session = ScrollingCaptureSession(screen: screen, region: region, includesCursor: includesCursor)
-        session.onComplete = { [weak self] image, opensEditor in self?.finish(image, opensEditor: opensEditor) }
+        let sourceFrame = region.offsetBy(dx: screen.frame.minX, dy: screen.frame.minY)
+        session.onComplete = { [weak self] image, opensEditor in
+            self?.finish(image, opensEditor: opensEditor, sourceFrame: sourceFrame)
+        }
         session.onCancel = { [weak self] in self?.cancel() }
         session.onReselect = { [weak self] in
             guard let self else { return }
@@ -335,12 +373,25 @@ final class CaptureCoordinator {
         session.start()
     }
 
+    private func beginRecording(screen: NSScreen, region: NSRect) {
+        closeSelection()
+        let session = ScreenRecordingSession()
+        recordingSession = session
+        session.onEnd = { [weak self] result in
+            guard let self else { return }
+            self.cleanUp()
+            self.onRecordingEnd?(result)
+        }
+        session.start(screen: screen, region: region, includesCursor: includesCursor)
+    }
+
     private func cleanUp() {
         sessionID = nil
         captureTask?.cancel()
         captureTask = nil
         scrollingSession?.stop()
         scrollingSession = nil
+        recordingSession = nil
         closeSelection()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         screenObserver = nil

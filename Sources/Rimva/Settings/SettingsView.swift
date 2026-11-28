@@ -9,6 +9,7 @@ struct SettingsView: View {
     var onStyleEditingChanged: (Bool) -> Void = { _ in }
     @State private var previewAppearance: RenderAppearance = .light
     @State private var previewError: String?
+    @State private var elementPermissionGranted = false
 
     private var palette: ThemePalette { preferences.palette }
     private let optionWidth: CGFloat = 240
@@ -48,10 +49,12 @@ struct SettingsView: View {
         .focusEffectDisabled()
         .onAppear {
             preferences.refreshSystemStatus()
+            elementPermissionGranted = CaptureElementLookup.permissionGranted
             previewAppearance = preferences.renderAppearance
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             preferences.refreshSystemStatus()
+            elementPermissionGranted = CaptureElementLookup.permissionGranted
         }
     }
 
@@ -131,6 +134,20 @@ struct SettingsView: View {
                         Image(systemName: "arrow.up.forward.square").frame(width: 18, height: 26)
                     }
                     .buttonStyle(.plain).accessibilityLabel(L("打开权限设置…")).help(L("打开权限设置…"))
+                }
+            }
+            settingsRow(L("截图元素识别")) {
+                HStack(spacing: 10) {
+                    Text(elementPermissionGranted ? L("已授权") : L("未授权"))
+                        .foregroundStyle(Color(nsColor: palette.secondary))
+                    if !elementPermissionGranted {
+                        Button { CaptureElementLookup.requestPermission() } label: {
+                            Image(systemName: "arrow.up.forward.square").frame(width: 18, height: 26)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L("授权元素识别…"))
+                        .help(L("授权元素识别…"))
+                    }
                 }
             }
         }

@@ -8,9 +8,11 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     var onConfirm: ((Bool) -> Void)?
     var onCopyText: (() -> Void)?
     var onCancel: (() -> Void)?
+    var elementLookup: ((Int, NSPoint, @escaping (NSRect?) -> Void) -> Void)? { didSet { refreshLabels() } }
     var toolbarSafeBounds: NSRect { didSet { needsLayout = true } }
     var isWindowMode = false { didSet { refreshLabels(); refresh() } }
     var isScrollingMode = false { didSet { refreshLabels(); refresh() } }
+    var isRecordingMode = false { didSet { refreshLabels(); refresh() } }
     var isFullScreenMode = false { didSet { selection = isFullScreenMode ? bounds : nil; refresh() } }
     var selectedRect: NSRect? { selection }
     private(set) var selectedWindowIndex: Int?
@@ -18,6 +20,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         guard !isRecognizingText else { return false }
         if isWindowMode { return selectedWindowIndex != nil }
         guard let selection, let pixelRect else { return false }
+        if isRecordingMode { return pixelRect.width >= 2 && pixelRect.height >= 2 }
         return isScrollingMode ? selection.width >= 40 && selection.height >= 80 : pixelRect.width >= 1 && pixelRect.height >= 1
     }
 
@@ -25,9 +28,14 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     private let windowRects: [NSRect]
     private var selection: NSRect?
     private var drag: Drag?
+    private var elementCandidate: (windowIndex: Int, rect: NSRect)?
     private var hasCommittedScrollingSelection = false
     private var canHoverWindows: Bool {
         isWindowMode || (isScrollingMode && !hasCommittedScrollingSelection && drag == nil)
+    }
+    private var canHoverElements: Bool {
+        elementLookup != nil && !isWindowMode && !isScrollingMode && !isRecordingMode && !isFullScreenMode
+            && !isRecognizingText && selection == nil && drag == nil
     }
     private var canAdjustSelection: Bool { !isScrollingMode || hasCommittedScrollingSelection }
     private var startPoint = NSPoint.zero
@@ -50,8 +58,8 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     private var recognitionMessage: String?
     private var selectedRatio: CGFloat? { [nil, CGFloat(1), CGFloat(4) / 3, CGFloat(16) / 9][ratioIndex] }
 
-    private enum Drag {
-        case windowCandidate, create, move, resize(Int)
+    private enum Drag: Equatable {
+        case windowCandidate, elementCandidate, create, move, resize(Int)
     }
 
     init(image: CGImage?, size: NSSize, windowRects: [NSRect]) {
@@ -132,13 +140,14 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         editorButton.title = L("编辑")
         editorButton.toolTip = L("在编辑器中打开")
         editorButton.setAccessibilityLabel(L("在编辑器中打开"))
-        editorButton.isHidden = isScrollingMode
+        editorButton.isHidden = isScrollingMode || isRecordingMode
         copyTextButton.title = L("复制文字")
         copyTextButton.toolTip = isRecognizingText ? L("正在识别文字…") : L("复制文字") + " (⇧⌘C)"
         copyTextButton.setAccessibilityLabel(L("复制文字"))
-        copyTextButton.isHidden = isScrollingMode || isWindowMode
-        confirmButton.title = isScrollingMode ? L("开始") : L("截图")
-        confirmButton.toolTip = isScrollingMode ? L("按回车开始") : L("按回车截图")
+        copyTextButton.isHidden = isScrollingMode || isWindowMode || isRecordingMode
+        (confirmButton.cell as? CaptureActionCell)?.symbol = isRecordingMode ? "record.circle" : "viewfinder"
+        confirmButton.title = isRecordingMode ? L("开始录制") : isScrollingMode ? L("开始") : L("截图")
+        confirmButton.toolTip = isScrollingMode || isRecordingMode ? L("按回车开始") : L("按回车截图")
         ratioButtons.first?.title = L("自由")
         widthField.setAccessibilityLabel(L("宽度（像素）"))
         heightField.setAccessibilityLabel(L("高度（像素）"))
@@ -148,6 +157,10 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         ratioButton.toolTip = L("选区比例")
         if isWindowMode {
             setAccessibilityLabel(L("窗口截图。单击窗口截图，空格切换区域，Escape 取消。"))
+        } else if isRecordingMode {
+            setAccessibilityLabel(L("录屏选区。拖动框选，回车录制，Escape 取消。"))
+        } else if elementLookup != nil {
+            setAccessibilityLabel(L("截图选区。单击选择元素或拖动框选，空格切换窗口，回车截图，Escape 取消。"))
         } else {
             setAccessibilityLabel(isScrollingMode ? L("长截屏选区。单击选择窗口或拖动框选，回车开始，Escape 取消。") : L("截图选区。拖动选择，空格切换窗口，回车截图，Escape 取消。"))
         }
@@ -180,7 +193,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     override func layout() {
         super.layout()
         let showPrecision = selection != nil && !isWindowMode && !isFullScreenMode && canAdjustSelection
-        let buttons = isScrollingMode ? [cancelButton, confirmButton] : [copyTextButton, editorButton, cancelButton, confirmButton]
+        let buttons = isScrollingMode || isRecordingMode ? [cancelButton, confirmButton] : [copyTextButton, editorButton, cancelButton, confirmButton]
         // Text width + 14-point icon + 5-point gap + symmetric 8-point padding.
         let actionWidths = buttons.map { ceil($0.attributedTitle.size().width + 35) }
         let precisionWidth: CGFloat = showPrecision ? 162 : 0
@@ -286,6 +299,8 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     func clearSelection() {
         selection = nil
         selectedWindowIndex = nil
+        elementCandidate = nil
+        pointer = nil
         drag = nil
         hasCommittedScrollingSelection = false
         refresh()
@@ -298,16 +313,45 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         refresh()
     }
 
+    func updateHoverSelection(at point: NSPoint) {
+        pointer = clamped(point)
+        needsDisplay = true
+        if canHoverWindows {
+            onActivate?()
+            updateWindowSelection(at: point)
+            return
+        }
+        guard canHoverElements, !toolbar.frame.contains(point),
+              let windowIndex = windowRects.firstIndex(where: { $0.contains(point) }) else {
+            elementCandidate = nil
+            return
+        }
+        if let candidate = elementCandidate, candidate.windowIndex != windowIndex || !candidate.rect.contains(point) {
+            elementCandidate = nil
+        }
+        elementLookup?(windowIndex, point) { [weak self] rect in
+            guard let self, self.canHoverElements, self.pointer == point else { return }
+            if let visibleRect = rect?.intersection(self.bounds), visibleRect.contains(point) {
+                self.elementCandidate = (windowIndex, visibleRect)
+            } else {
+                self.elementCandidate = nil
+            }
+            self.needsDisplay = true
+        }
+    }
+
     override func mouseEntered(with event: NSEvent) {
-        if canHoverWindows { onActivate?(); updateWindowSelection(at: convert(event.locationInWindow, from: nil)) }
+        updateHoverSelection(at: convert(event.locationInWindow, from: nil))
     }
-
     override func mouseMoved(with event: NSEvent) {
-        pointer = clamped(convert(event.locationInWindow, from: nil)); needsDisplay = true
-        if canHoverWindows { onActivate?(); updateWindowSelection(at: convert(event.locationInWindow, from: nil)) }
+        updateHoverSelection(at: convert(event.locationInWindow, from: nil))
     }
 
-    override func mouseExited(with event: NSEvent) { pointer = nil; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) {
+        pointer = nil
+        if drag != .elementCandidate { elementCandidate = nil }
+        needsDisplay = true
+    }
 
     override func mouseDown(with event: NSEvent) {
         guard !isRecognizingText else { return }
@@ -333,6 +377,12 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
             drag = .windowCandidate
             return
         }
+        if canHoverElements, let candidate = elementCandidate, candidate.rect.contains(point),
+           windowRects.firstIndex(where: { $0.contains(point) }) == candidate.windowIndex {
+            // A click commits the visible hint; a drag still draws a free selection from here.
+            drag = .elementCandidate
+            return
+        }
         if let selection {
             startRect = selection
             if let handle = handles(for: selection).firstIndex(where: { hypot($0.x - point.x, $0.y - point.y) <= 9 }) {
@@ -346,6 +396,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
                 return
             }
         }
+        elementCandidate = nil
         selectedWindowIndex = nil
         selection = NSRect(origin: point, size: .zero)
         startRect = .zero
@@ -359,10 +410,11 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         let point = clamped(convert(event.locationInWindow, from: nil))
         pointer = point
         switch drag {
-        case .windowCandidate, .create:
-            if case .windowCandidate = drag {
+        case .windowCandidate, .elementCandidate, .create:
+            if drag != .create {
                 guard hypot(point.x - startPoint.x, point.y - startPoint.y) >= 3 else { return }
-                hasCommittedScrollingSelection = true
+                if drag == .windowCandidate { hasCommittedScrollingSelection = true }
+                elementCandidate = nil
                 selectedWindowIndex = nil
                 self.drag = .create
             }
@@ -393,26 +445,38 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
-        if case .windowCandidate? = drag {
+        switch drag {
+        case .windowCandidate:
             hasCommittedScrollingSelection = selection != nil
+        case .elementCandidate:
+            selection = elementCandidate?.rect
+        case .create where selection?.isEmpty == true:
+            selection = nil
+        default:
+            break
         }
+        elementCandidate = nil
         drag = nil
         refresh()
+        if canHoverElements { updateHoverSelection(at: convert(event.locationInWindow, from: nil)) }
     }
 
     override func draw(_ dirtyRect: NSRect) {
         // The screenshot lives in its own layer; clear the transparent overlay on each redraw.
         if image != nil { NSGraphicsContext.current?.cgContext.clear(bounds) }
         let mask = NSBezierPath(rect: bounds)
-        if let selection, !selection.isEmpty { mask.appendRect(selection) }
+        let highlightedRect = selection ?? elementCandidate?.rect
+        if let highlightedRect, !highlightedRect.isEmpty { mask.appendRect(highlightedRect) }
         mask.windingRule = .evenOdd
         NSColor.black.withAlphaComponent(image == nil ? 0.22 : 0.38).setFill()
         mask.fill()
-        if let selection, selection.width > 0, selection.height > 0 {
+        if let highlightedRect, !highlightedRect.isEmpty {
             Preferences.shared.palette.accent.setStroke()
-            let outline = NSBezierPath(rect: selection.insetBy(dx: 0.5, dy: 0.5))
+            let outline = NSBezierPath(rect: highlightedRect.insetBy(dx: 0.5, dy: 0.5))
             outline.lineWidth = 2
             outline.stroke()
+        }
+        if let selection, !selection.isEmpty {
             if !isWindowMode && !isFullScreenMode && canAdjustSelection {
                 for point in handles(for: selection) {
                     let handle = NSBezierPath(roundedRect: NSRect(x: point.x - 4, y: point.y - 4, width: 8, height: 8), xRadius: 2, yRadius: 2)
@@ -430,7 +494,9 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
                 drawBadge(text, centerX: selection.midX, y: y, fontSize: 11)
             }
         }
-        if let pointer, !isWindowMode, !isFullScreenMode, selection == nil || drag != nil { drawMagnifier(at: pointer) }
+        if let pointer, !isWindowMode, !isFullScreenMode, elementCandidate == nil, selection == nil || drag != nil {
+            drawMagnifier(at: pointer)
+        }
 
         if let message = recognitionMessage {
             let above = toolbar.frame.maxY + 8
@@ -591,7 +657,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
 
     @objc private func cancelSelection() { onCancel?() }
     @objc private func copySelectionText() {
-        guard canConfirm, !isWindowMode, !isScrollingMode else { return }
+        guard canConfirm, !isWindowMode, !isScrollingMode, !isRecordingMode else { return }
         onCopyText?()
     }
 
