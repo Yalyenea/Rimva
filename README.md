@@ -64,7 +64,7 @@ Choose Copy text (`⇧⌘C`) in the region or full-screen confirmation bar to re
 Region capture keeps dimensions, aspect ratio, and action buttons on one row, in the order Copy text → Edit → Cancel → Capture. Enter a width and height in pixels, or choose Free, 1:1, 4:3, or 16:9. Escape cancels even when a dimension field or ratio panel has focus.
 
 To select interface elements in region capture, grant Accessibility access under Settings → Capture → Detect interface elements. Hover to highlight an element, click to select it, or drag to draw an area.
-Detected text paragraphs follow the bounds of their lines, with up to 8 points of space on each side within the window and display edges.
+Automatic selection follows the text bounds of paragraphs and groups of paragraphs, including quotes and inline links. It keeps up to 8 points of space on each side within the window and display edges.
 
 To record, press `⌃⌥S` → `7`, drag to select an area, then choose Record. Choose Stop on the floating toolbar, then pick MP4 or GIF in the save dialog. Screen recordings are silent.
 

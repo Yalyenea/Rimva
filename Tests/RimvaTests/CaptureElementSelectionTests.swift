@@ -3,16 +3,41 @@ import XCTest
 @testable import Rimva
 
 final class CaptureElementSelectionTests: XCTestCase {
-    func testParagraphUsesTheCombinedBoundsOfItsTextRuns() {
-        let first = CaptureElementLookup.ElementBounds(role: NSAccessibility.Role.staticText.rawValue,
-                                                      rect: CGRect(x: 30, y: 40, width: 260, height: 22))
-        let second = CaptureElementLookup.ElementBounds(role: NSAccessibility.Role.staticText.rawValue,
-                                                       rect: CGRect(x: 30, y: 62, width: 180, height: 22))
-        let control = CaptureElementLookup.ElementBounds(role: NSAccessibility.Role.button.rawValue,
-                                                        rect: CGRect(x: 30, y: 90, width: 100, height: 24))
+    func testTextGroupUsesTextBoundsAcrossParagraphsQuotesAndInlineLinks() {
+        struct Element {
+            let frame: CaptureElementLookup.ElementBounds
+            let children: [Element]
 
-        XCTAssertEqual(CaptureElementLookup.textGroupBounds([first, second]), CGRect(x: 30, y: 40, width: 260, height: 44))
-        XCTAssertNil(CaptureElementLookup.textGroupBounds([first, second, control]))
+            init(_ role: NSAccessibility.Role, _ rect: CGRect, children: [Element] = []) {
+                frame = .init(role: role.rawValue, rect: rect)
+                self.children = children
+            }
+        }
+
+        func textBounds(_ children: [Element], containing point: CGPoint? = nil) -> CGRect? {
+            CaptureElementLookup.textGroupBounds(of: Element(.group, .zero, children: children),
+                                                containing: point,
+                                                frame: { $0.frame }, children: { Array($0.children.prefix($1)) })
+        }
+
+        let first = Element(.staticText, CGRect(x: 30, y: 40, width: 260, height: 22))
+        let second = Element(.staticText, CGRect(x: 30, y: 62, width: 180, height: 22))
+        let quoteFrame = CGRect(x: 18, y: 36, width: 320, height: 54)
+        let quote = Element(.group, quoteFrame, children: [Element(.group, quoteFrame, children: [first, second])])
+        let prose = Element(.staticText, CGRect(x: 18, y: 110, width: 210, height: 22))
+        let link = Element(.link, CGRect(x: 228, y: 110, width: 88, height: 22))
+        let paragraph = Element(.group, CGRect(x: 18, y: 110, width: 320, height: 22), children: [prose, link])
+        let button = Element(.button, CGRect(x: 18, y: 135, width: 100, height: 24))
+        let mixed = Element(.group, CGRect(x: 18, y: 110, width: 320, height: 52), children: [prose, button])
+        let article = Element(.group, CGRect(x: 18, y: 36, width: 320, height: 96), children: [quote, paragraph])
+        let page = Element(.group, CGRect(x: 0, y: 0, width: 400, height: 300), children: [article, button])
+
+        XCTAssertEqual(textBounds([first, second]), CGRect(x: 30, y: 40, width: 260, height: 44))
+        XCTAssertEqual(textBounds([quote, paragraph]), CGRect(x: 18, y: 40, width: 298, height: 92))
+        XCTAssertNil(textBounds([quote, mixed]))
+        XCTAssertNil(textBounds([link]))
+        XCTAssertEqual(textBounds([page], containing: CGPoint(x: 36, y: 100)), CGRect(x: 18, y: 40, width: 298, height: 92))
+        XCTAssertNil(textBounds([page], containing: CGPoint(x: 36, y: 146)))
     }
 
     @MainActor func testClickCommitsPaddedTextClippedToDisplay() throws {

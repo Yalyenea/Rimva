@@ -1,5 +1,5 @@
 @preconcurrency import ApplicationServices
-import Foundation
+import AppKit
 
 @MainActor
 final class CaptureElementLookup {
@@ -75,8 +75,11 @@ final class CaptureElementLookup {
         switch element.role {
         case kAXGroupRole:
             textBounds = textChildrenBounds(of: hit)?.intersection(element.rect)
-        case kAXStaticTextRole:
-            // Browsers can hit either the paragraph or an individual text run inside it.
+        case "AXWebArea":
+            // A browser can report the viewport itself when the pointer is between paragraphs.
+            textBounds = textChildrenBounds(of: hit, containing: point)?.intersection(element.rect)
+        case kAXStaticTextRole, NSAccessibility.Role.link.rawValue:
+            // Browsers can hit either the paragraph or one of its text runs or links.
             textBounds = textGroupParent(of: hit).flatMap { textChildrenBounds(of: $0) }
         default:
             textBounds = nil
@@ -99,23 +102,68 @@ final class CaptureElementLookup {
         return parent
     }
 
-    nonisolated private static func textChildrenBounds(of element: AXUIElement) -> CGRect? {
-        // Inspect small text groups without walking large, potentially slow accessibility trees.
-        let limit = 24
-        var values: CFArray?
-        guard AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, limit + 1, &values) == .success,
-              let children = values as? [AXUIElement], children.count <= limit else { return nil }
-        return textGroupBounds(children.lazy.map { frame(of: $0) })
+    nonisolated private static func textChildrenBounds(of element: AXUIElement, containing point: CGPoint? = nil) -> CGRect? {
+        textGroupBounds(of: element, containing: point, frame: frame(of:)) { node, count in
+            var values: CFArray?
+            guard AXUIElementCopyAttributeValues(node, kAXChildrenAttribute as CFString, 0, count, &values) == .success else { return nil }
+            return values as? [AXUIElement]
+        }
     }
 
-    nonisolated static func textGroupBounds(_ children: some Sequence<ElementBounds?>) -> CGRect? {
-        var bounds = CGRect.null
-        for child in children {
-            // Web paragraphs are groups, but groups containing controls keep their original geometry.
-            guard let child, child.role == kAXStaticTextRole else { return nil }
-            if !child.rect.isEmpty { bounds = bounds.union(child.rect) }
+    nonisolated static func textGroupBounds<Node>(
+        of group: Node, containing point: CGPoint? = nil,
+        frame: (Node) -> ElementBounds?, children: (Node, Int) -> [Node]?
+    ) -> CGRect? {
+        // Share one budget across the walk so large accessibility trees cannot monopolize hover lookup.
+        var remaining = 64
+
+        func textBounds(in group: Node) -> CGRect? {
+            guard remaining > 0, let nodes = children(group, remaining + 1), nodes.count <= remaining else { return nil }
+            var bounds = CGRect.null
+            var containsText = false
+            for node in nodes {
+                guard remaining > 0, let element = frame(node) else { return nil }
+                remaining -= 1
+                let rect: CGRect
+                switch element.role {
+                case kAXStaticTextRole, kAXHeadingRole:
+                    rect = element.rect
+                    if !rect.isEmpty { containsText = true }
+                case kAXGroupRole:
+                    guard let nested = textBounds(in: node) else { return nil }
+                    rect = nested.intersection(element.rect)
+                    if !rect.isEmpty { containsText = true }
+                case NSAccessibility.Role.link.rawValue:
+                    // Include inline links alongside prose without treating link-only groups as text.
+                    rect = element.rect
+                default:
+                    return nil
+                }
+                if !rect.isEmpty { bounds = bounds.union(rect) }
+            }
+            return containsText ? bounds : nil
         }
-        return bounds.isEmpty ? nil : bounds
+
+        func textBounds(at point: CGPoint, below group: Node) -> CGRect? {
+            guard remaining > 0, let nodes = children(group, remaining + 1), nodes.count <= remaining else { return nil }
+            for node in nodes {
+                guard remaining > 0 else { return nil }
+                remaining -= 1
+                guard let element = frame(node), element.rect.contains(point) else { continue }
+                if element.role == kAXGroupRole {
+                    if let bounds = textBounds(in: node)?.intersection(element.rect), bounds.contains(point) {
+                        return bounds
+                    }
+                    if let nested = textBounds(at: point, below: node) { return nested.intersection(element.rect) }
+                } else if element.role == kAXStaticTextRole || element.role == kAXHeadingRole {
+                    return element.rect
+                }
+            }
+            return nil
+        }
+
+        if let point { return textBounds(at: point, below: group) }
+        return textBounds(in: group)
     }
 
     nonisolated private static func frame(of element: AXUIElement) -> ElementBounds? {
