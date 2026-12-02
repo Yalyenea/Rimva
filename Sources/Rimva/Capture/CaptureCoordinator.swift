@@ -150,8 +150,8 @@ final class CaptureCoordinator {
                     let window = selectable[index]
                     guard let processID = window.owningApplication?.processID else { completion(nil); return }
                     let point = CGPoint(x: screenLeft + localPoint.x, y: screenBottomFromTop - localPoint.y)
-                    CaptureElementLookup.shared.find(in: .init(processID: processID, frame: window.frame), at: point) {
-                        completion($0.map(overlayRect))
+                    CaptureElementLookup.shared.find(in: .init(processID: processID, frame: window.frame), at: point) { hit in
+                        completion(hit.map { .init(rect: overlayRect($0.rect), isText: $0.isText) })
                     }
                 }
             }

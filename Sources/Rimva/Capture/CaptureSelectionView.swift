@@ -4,11 +4,13 @@ import RimvaCore
 /// Selection geometry uses AppKit points; only the final crop converts to native image pixels.
 @MainActor
 final class CaptureSelectionView: NSView, NSTextFieldDelegate {
+    private static let textPadding: CGFloat = 8
+
     var onActivate: (() -> Void)?
     var onConfirm: ((Bool) -> Void)?
     var onCopyText: (() -> Void)?
     var onCancel: (() -> Void)?
-    var elementLookup: ((Int, NSPoint, @escaping (NSRect?) -> Void) -> Void)? { didSet { refreshLabels() } }
+    var elementLookup: ((Int, NSPoint, @escaping (CaptureElementLookup.Hit?) -> Void) -> Void)? { didSet { refreshLabels() } }
     var toolbarSafeBounds: NSRect { didSet { needsLayout = true } }
     var isWindowMode = false { didSet { refreshLabels(); refresh() } }
     var isScrollingMode = false { didSet { refreshLabels(); refresh() } }
@@ -28,7 +30,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     private let windowRects: [NSRect]
     private var selection: NSRect?
     private var drag: Drag?
-    private var elementCandidate: (windowIndex: Int, rect: NSRect)?
+    private var elementCandidate: (windowIndex: Int, hitRect: NSRect, selectionRect: NSRect)?
     private var hasCommittedScrollingSelection = false
     private var canHoverWindows: Bool {
         isWindowMode || (isScrollingMode && !hasCommittedScrollingSelection && drag == nil)
@@ -326,13 +328,17 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
             elementCandidate = nil
             return
         }
-        if let candidate = elementCandidate, candidate.windowIndex != windowIndex || !candidate.rect.contains(point) {
+        if let candidate = elementCandidate, candidate.windowIndex != windowIndex || !candidate.hitRect.contains(point) {
             elementCandidate = nil
         }
-        elementLookup?(windowIndex, point) { [weak self] rect in
+        elementLookup?(windowIndex, point) { [weak self] hit in
             guard let self, self.canHoverElements, self.pointer == point else { return }
-            if let visibleRect = rect?.intersection(self.bounds), visibleRect.contains(point) {
-                self.elementCandidate = (windowIndex, visibleRect)
+            let visibleWindow = self.windowRects[windowIndex].intersection(self.bounds)
+            if let hit, visibleWindow.contains(point), hit.rect.contains(point) {
+                // Keep the hit target tight and clip the text's surroundings to its own window.
+                let padding = hit.isText ? Self.textPadding : 0
+                let selectionRect = hit.rect.insetBy(dx: -padding, dy: -padding).intersection(visibleWindow)
+                self.elementCandidate = (windowIndex, hit.rect.intersection(visibleWindow), selectionRect)
             } else {
                 self.elementCandidate = nil
             }
@@ -377,7 +383,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
             drag = .windowCandidate
             return
         }
-        if canHoverElements, let candidate = elementCandidate, candidate.rect.contains(point),
+        if canHoverElements, let candidate = elementCandidate, candidate.hitRect.contains(point),
            windowRects.firstIndex(where: { $0.contains(point) }) == candidate.windowIndex {
             // A click commits the visible hint; a drag still draws a free selection from here.
             drag = .elementCandidate
@@ -449,7 +455,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         case .windowCandidate:
             hasCommittedScrollingSelection = selection != nil
         case .elementCandidate:
-            selection = elementCandidate?.rect
+            selection = elementCandidate?.selectionRect
         case .create where selection?.isEmpty == true:
             selection = nil
         default:
@@ -465,7 +471,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         // The screenshot lives in its own layer; clear the transparent overlay on each redraw.
         if image != nil { NSGraphicsContext.current?.cgContext.clear(bounds) }
         let mask = NSBezierPath(rect: bounds)
-        let highlightedRect = selection ?? elementCandidate?.rect
+        let highlightedRect = selection ?? elementCandidate?.selectionRect
         if let highlightedRect, !highlightedRect.isEmpty { mask.appendRect(highlightedRect) }
         mask.windingRule = .evenOdd
         NSColor.black.withAlphaComponent(image == nil ? 0.22 : 0.38).setFill()
