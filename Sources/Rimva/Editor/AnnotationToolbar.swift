@@ -58,7 +58,7 @@ struct AnnotationToolbar: View {
                     session.updateSelected { $0.fontSize = size }
                 }), values: [24.0, 32.0, 48.0]) { Text("\(Int($0))") }
                     .frame(width: 116).accessibilityLabel(L("字号"))
-            } else if session.tool == .arrow || session.tool == .rectangle || session.selected?.kind == .arrow || session.selected?.kind == .rectangle {
+            } else if session.tool.annotation?.supportsLineWidth == true || session.selected?.kind.supportsLineWidth == true {
                 separator
                 HStack(spacing: 2) {
                     widthButton(3, title: "细")

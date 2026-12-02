@@ -3,16 +3,47 @@ import Combine
 import RimvaCore
 
 enum EditorTool: String, CaseIterable, Identifiable {
-    case select, arrow, rectangle, text, number, redact, crop, selectText
+    case select, arrow, line, rectangle, ellipse, triangle, text, number, redact, crop, selectText
     var id: String { rawValue }
-    var title: String { switch self { case .select: return L("选择"); case .arrow: return L("箭头"); case .rectangle: return L("矩形"); case .text: return L("文字"); case .number: return L("序号"); case .redact: return L("遮挡"); case .crop: return L("裁剪"); case .selectText: return L("选取文字") } }
-    var symbol: String { switch self { case .select: return "cursorarrow"; case .arrow: return "arrow.up.right"; case .rectangle: return "rectangle"; case .text: return "textformat"; case .number: return "1.circle"; case .redact: return "eye.slash.fill"; case .crop: return "crop"; case .selectText: return "character.cursor.ibeam" } }
+    var title: String {
+        switch self {
+        case .select: L("选择")
+        case .arrow: L("箭头")
+        case .line: L("线段")
+        case .rectangle: L("矩形")
+        case .ellipse: L("椭圆")
+        case .triangle: L("三角形")
+        case .text: L("文字")
+        case .number: L("序号")
+        case .redact: L("遮挡")
+        case .crop: L("裁剪")
+        case .selectText: L("选取文字")
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .select: "cursorarrow"
+        case .arrow: "arrow.up.right"
+        case .line: "line.diagonal"
+        case .rectangle: "rectangle"
+        case .ellipse: "oval"
+        case .triangle: "triangle"
+        case .text: "textformat"
+        case .number: "1.circle"
+        case .redact: "eye.slash.fill"
+        case .crop: "crop"
+        case .selectText: "character.cursor.ibeam"
+        }
+    }
     var annotation: AnnotationKind? { AnnotationKind(rawValue: rawValue) }
     var shortcut: String {
         switch self {
         case .select: "v"
         case .arrow: "a"
+        case .line: "l"
         case .rectangle: "r"
+        case .ellipse: "e"
+        case .triangle: "g"
         case .text: "t"
         case .number: "n"
         case .redact: "m"

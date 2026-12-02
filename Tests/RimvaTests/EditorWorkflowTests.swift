@@ -651,6 +651,113 @@ final class EditorWorkflowTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(png.colorAt(x: 20, y: 15)).alphaComponent, 1)
     }
 
+    @MainActor func testShapeGesturesPreserveEndpointsAndUndoEachDrag() async throws {
+        let session = EditorSession()
+        let source = try image(width: 160, height: 160)
+        let canvas = EditorCanvas(session: session)
+        canvas.frame = CGRect(x: 0, y: 0, width: 224, height: 272)
+        let context = try XCTUnwrap(CGContext(data: nil, width: 224, height: 272, bitsPerComponent: 8,
+                                             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        func send(_ type: NSEvent.EventType, x: CGFloat, y: CGFloat, modifiers: NSEvent.ModifierFlags = []) throws {
+            // At 1:1, the offscreen canvas places the image at (32, 64).
+            let location = canvas.convert(CGPoint(x: x + 32, y: y + 64), to: nil)
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location,
+                modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: 1))
+            switch type {
+            case .leftMouseDown: canvas.mouseDown(with: event)
+            case .leftMouseDragged: canvas.mouseDragged(with: event)
+            case .leftMouseUp: canvas.mouseUp(with: event)
+            default: XCTFail("Unexpected event type")
+            }
+        }
+        let drags: [(tool: EditorTool, end: CGPoint, modifiers: NSEvent.ModifierFlags)] = [
+            (.line, CGPoint(x: 120, y: 80), []),
+            (.line, CGPoint(x: 80, y: 40), []),
+            (.line, CGPoint(x: 120, y: 120), []),
+            (.line, CGPoint(x: 40, y: 40), []),
+            (.ellipse, CGPoint(x: 32, y: 48), []),
+            (.ellipse, CGPoint(x: 150, y: 172), .shift),
+            (.triangle, CGPoint(x: 32, y: 112), [])
+        ]
+        for drag in drags {
+            session.load(source)
+            session.zoom = canvas.convertToBacking(CGSize(width: 1, height: 1)).width
+            session.style = BackgroundStyle(enabled: false, rounded: false)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+            canvas.draw(canvas.bounds)
+            NSGraphicsContext.restoreGraphicsState()
+            session.selectTool(drag.tool)
+            try send(.leftMouseDown, x: 80, y: 80)
+            try send(.leftMouseUp, x: 80, y: 80)
+            XCTAssertTrue(session.state.annotations.isEmpty)
+            XCTAssertFalse(session.canUndo)
+
+            try send(.leftMouseDown, x: 80, y: 80)
+            try send(.leftMouseDragged, x: drag.end.x, y: drag.end.y, modifiers: drag.modifiers)
+            let preview = try XCTUnwrap(session.selected)
+            XCTAssertEqual(preview.kind, drag.tool.annotation)
+            XCTAssertEqual(preview.start, CGPoint(x: 80, y: 80))
+            XCTAssertEqual(preview.end, drag.modifiers.contains(.shift) ? CGPoint(x: 160, y: 160) : drag.end)
+            try send(.leftMouseUp, x: drag.end.x, y: drag.end.y, modifiers: drag.modifiers)
+            session.undo()
+            XCTAssertTrue(session.state.annotations.isEmpty)
+            session.redo()
+            XCTAssertEqual(session.state.annotations, [preview])
+
+            session.selectTool(.select)
+            let center = CGPoint(x: preview.rect.midX, y: preview.rect.midY)
+            let offset = CGSize(width: -8, height: -6)
+            try send(.leftMouseDown, x: center.x, y: center.y)
+            XCTAssertEqual(session.selectedID, preview.id)
+            try send(.leftMouseDragged, x: center.x + offset.width, y: center.y + offset.height)
+            try send(.leftMouseUp, x: center.x + offset.width, y: center.y + offset.height)
+            let moved = preview.moved(by: offset)
+            XCTAssertEqual(session.selected, moved)
+
+            try send(.leftMouseDown, x: moved.end.x, y: moved.end.y)
+            try send(.leftMouseDragged, x: moved.end.x, y: moved.end.y - 12)
+            try send(.leftMouseUp, x: moved.end.x, y: moved.end.y - 12)
+            var resized = moved
+            resized.end.y -= 12
+            if drag.tool != .line {
+                let rect = resized.rect
+                resized.start = rect.origin
+                resized.end = CGPoint(x: rect.maxX, y: rect.maxY)
+            }
+            XCTAssertEqual(session.selected, resized)
+            session.undo()
+            XCTAssertEqual(session.state.annotations, [moved])
+            session.undo()
+            XCTAssertEqual(session.state.annotations, [preview])
+        }
+    }
+
+    func testShapePNGContainsStrokesWithoutArrowheadsOrFills() throws {
+        let source = try image(width: 144, height: 80)
+        let marks = [
+            Annotation(kind: .line, start: CGPoint(x: 42, y: 24), end: CGPoint(x: 8, y: 24), colorHex: "#000000"),
+            Annotation(kind: .ellipse, start: CGPoint(x: 92, y: 56), end: CGPoint(x: 52, y: 16), colorHex: "#000000"),
+            Annotation(kind: .triangle, start: CGPoint(x: 136, y: 56), end: CGPoint(x: 104, y: 16), colorHex: "#000000")
+        ]
+        let state = EditState(crop: CGRect(x: 4, y: 8, width: 140, height: 64), annotations: marks)
+        let output = try ImageRenderer.render(image: source, state: state, style: BackgroundStyle(enabled: false, rounded: false))
+        let png = try XCTUnwrap(NSBitmapImageRep(data: ImageExporter.png(output)))
+        XCTAssertEqual(png.pixelsWide, 140)
+        XCTAssertEqual(png.pixelsHigh, 64)
+        // Sample source coordinates, translated by the crop origin.
+        for (x, y) in [(22, 24), (72, 16), (52, 36), (120, 16), (112, 36), (120, 56)] {
+            let color = try XCTUnwrap(png.colorAt(x: x - 4, y: y - 8))
+            XCTAssertEqual(color.redComponent, 0, accuracy: 0.05, "Stroke at (\(x), \(y))")
+        }
+        for (x, y) in [(18, 30), (72, 36), (53, 17), (120, 36), (105, 17)] {
+            let color = try XCTUnwrap(png.colorAt(x: x - 4, y: y - 8))
+            XCTAssertEqual(color.redComponent, 1, accuracy: 0.05, "Background at (\(x), \(y))")
+        }
+    }
+
     @MainActor func testSavedStateFollowsUndoAndRedo() async throws {
         let session = EditorSession()
         session.load(try image())

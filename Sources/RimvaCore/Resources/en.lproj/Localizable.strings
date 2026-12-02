@@ -124,7 +124,10 @@
 "图片编辑画布" = "Image editing canvas";
 "标注文字" = "Annotation text";
 "箭头" = "Arrow";
+"线段" = "Line";
 "矩形" = "Rectangle";
+"椭圆" = "Ellipse";
+"三角形" = "Triangle";
 "文字" = "Text";
 "序号" = "Number";
 "遮挡" = "Redact";

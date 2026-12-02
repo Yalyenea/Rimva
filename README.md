@@ -22,7 +22,7 @@ Requires macOS 14 or later. Supports Apple silicon and Intel Macs.
 
 - Region, window, full-screen, and scrolling capture.
 - Screen recording with MP4 and GIF export.
-- Arrows, rectangles, text, numbered steps, solid redactions, cropping, undo, and redo.
+- Arrows, lines, rectangles, ellipses, triangles, text, numbered steps, solid redactions, cropping, undo, and redo.
 - 12 Rosé Pine background presets: six color palettes, each with gradient and abstract variants. Custom images, image folders, and macOS wallpapers are also supported.
 - Padding, separate screenshot and background corner radii, screenshot opacity, shadows, and light and dark backgrounds. Screenshot corners can remain transparent with the background disabled.
 - Canvas zooming, scrolling, and panning for editing long screenshots.
@@ -82,10 +82,14 @@ Hover over a tool to see its name and shortcut. Typing in a text field does not 
 | Shortcut | Tool | Shortcut | Tool |
 | --- | --- | --- | --- |
 | `V` | Select | `A` | Arrow |
-| `R` | Rectangle | `T` | Text |
-| `N` | Number | `M` | Redact |
-| `C` | Crop | `B` | Background panel |
-| `O` | Select text | `⇧⌘C` | Copy text |
+| `L` | Line | `R` | Rectangle |
+| `E` | Ellipse | `G` | Triangle |
+| `T` | Text | `N` | Number |
+| `M` | Redact | `C` | Crop |
+| `B` | Background panel | `O` | Select text |
+| `⇧⌘C` | Copy text | | |
+
+Hold Shift while dragging with the Ellipse tool to draw a circle.
 
 Copying keeps the editor open. After editing, press `⌘↵` to copy the updated image. Use `⌘S` to save or `⇧⌘S` to save as. Closing or replacing an unsaved image prompts you to save.
 

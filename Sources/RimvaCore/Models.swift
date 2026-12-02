@@ -142,7 +142,16 @@ public struct BackgroundStyle: Equatable, Codable {
 }
 
 public enum AnnotationKind: String, Codable, CaseIterable {
-    case arrow, rectangle, text, number, redact
+    case arrow, rectangle, text, number, redact, line, ellipse, triangle
+
+    package var usesEndpoints: Bool { self == .arrow || self == .line }
+
+    package var supportsLineWidth: Bool {
+        switch self {
+        case .arrow, .line, .rectangle, .ellipse, .triangle: true
+        case .text, .number, .redact: false
+        }
+    }
 }
 
 public struct Annotation: Identifiable, Equatable {

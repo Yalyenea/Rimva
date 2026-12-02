@@ -370,16 +370,27 @@ public enum ImageRenderer {
             context.fill(item.rect.integral)
         case .rectangle:
             context.stroke(item.rect)
-        case .arrow:
+        case .ellipse:
+            context.strokeEllipse(in: item.rect)
+        case .triangle:
+            let rect = item.rect
+            // Image coordinates run downward, so the apex stays at minY in every drag direction.
+            context.move(to: CGPoint(x: rect.midX, y: rect.minY))
+            context.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+            context.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+            context.closePath()
+            context.strokePath()
+        case .arrow, .line:
             let dx = item.end.x - item.start.x
             let dy = item.end.y - item.start.y
             let length = hypot(dx, dy)
             guard length > 0 else { return }
-            let head = min(max(CGFloat(item.lineWidth) * 3.5, 12), length * 0.6)
-            let angle = atan2(dy, dx)
             context.move(to: item.start)
             context.addLine(to: item.end)
             context.strokePath()
+            guard item.kind == .arrow else { return }
+            let head = min(max(CGFloat(item.lineWidth) * 3.5, 12), length * 0.6)
+            let angle = atan2(dy, dx)
             for delta in [-CGFloat.pi / 6, CGFloat.pi / 6] {
                 context.move(to: item.end)
                 context.addLine(to: CGPoint(

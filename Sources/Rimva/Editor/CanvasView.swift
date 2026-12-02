@@ -226,6 +226,32 @@ final class EditorCanvas: NSView, NSTextViewDelegate {
     private func corners(_ rect: CGRect) -> [CGPoint] {
         [CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.minY), CGPoint(x: rect.minX, y: rect.maxY), CGPoint(x: rect.maxX, y: rect.maxY)]
     }
+    private func handles(for mark: Annotation) -> [CGPoint] {
+        mark.kind.usesEndpoints ? [mark.start, mark.end] : corners(mark.rect)
+    }
+    private func hits(_ mark: Annotation, at point: CGPoint) -> Bool {
+        guard mark.kind.usesEndpoints else {
+            return viewRect(mark.rect).insetBy(dx: -6, dy: -6).contains(point)
+        }
+        let a = viewPoint(mark.start), b = viewPoint(mark.end)
+        let dx = b.x - a.x, dy = b.y - a.y
+        let lengthSquared = dx * dx + dy * dy
+        // Clamp the projection to the segment, so points beyond its ends use the nearest endpoint.
+        let t = lengthSquared > 0 ? min(1, max(0, ((point.x - a.x) * dx + (point.y - a.y) * dy) / lengthSquared)) : 0
+        let radius = mark.kind == .line ? max(8, mark.lineWidth * scale / 2) : 8
+        return hypot(point.x - a.x - t * dx, point.y - a.y - t * dy) < radius
+    }
+    private func squareCorner(from anchor: CGPoint, toward point: CGPoint) -> CGPoint {
+        let bounds = sourceBounds
+        let dx = point.x - anchor.x, dy = point.y - anchor.y
+        // An axis with no drag yet has no direction. Use the half with more room.
+        let left = dx < 0 || (dx == 0 && anchor.x > bounds.midX)
+        let up = dy < 0 || (dy == 0 && anchor.y > bounds.midY)
+        let width = left ? anchor.x - bounds.minX : bounds.maxX - anchor.x
+        let height = up ? anchor.y - bounds.minY : bounds.maxY - anchor.y
+        let side = min(max(abs(dx), abs(dy)), width, height)
+        return CGPoint(x: anchor.x + (left ? -side : side), y: anchor.y + (up ? -side : side))
+    }
     private func drawHandle(_ p: CGPoint, context: CGContext) {
         let side: CGFloat = hoveredHandle.map { hypot($0.x - p.x, $0.y - p.y) < 1 } == true ? 10 : 8
         let rect = CGRect(x: p.x - side / 2, y: p.y - side / 2, width: side, height: side)
@@ -233,10 +259,11 @@ final class EditorCanvas: NSView, NSTextViewDelegate {
         context.setStrokeColor(Preferences.shared.palette.accent.cgColor); context.setLineWidth(1); context.strokeEllipse(in: rect)
     }
     private func drawSelection(_ mark: Annotation, context: CGContext) {
-        let rect = viewRect(mark.rect)
-        context.setStrokeColor(Preferences.shared.palette.accent.cgColor); context.setLineWidth(1)
-        if mark.kind == .arrow { drawHandle(viewPoint(mark.start), context: context); drawHandle(viewPoint(mark.end), context: context) }
-        else { context.stroke(rect.insetBy(dx: -3, dy: -3)); corners(mark.rect).forEach { drawHandle(viewPoint($0), context: context) } }
+        if !mark.kind.usesEndpoints {
+            context.setStrokeColor(Preferences.shared.palette.accent.cgColor); context.setLineWidth(1)
+            context.stroke(viewRect(mark.rect).insetBy(dx: -3, dy: -3))
+        }
+        handles(for: mark).forEach { drawHandle(viewPoint($0), context: context) }
     }
     private func drawCrop(_ crop: CGRect, context: CGContext) {
         let all = viewRect(sourceBounds), selection = viewRect(crop)
@@ -267,20 +294,11 @@ final class EditorCanvas: NSView, NSTextViewDelegate {
         }
         if session.tool == .select {
             if let selected = session.selected {
-                let handles = selected.kind == .arrow ? [selected.start, selected.end] : corners(selected.rect)
-                if let index = handles.firstIndex(where: { hypot(viewPoint($0).x - view.x, viewPoint($0).y - view.y) < 9 }) {
+                if let index = handles(for: selected).firstIndex(where: { hypot(viewPoint($0).x - view.x, viewPoint($0).y - view.y) < 9 }) {
                     session.beginInteraction(); initialMark = selected; resizeHandle = index; return
                 }
             }
-            let hit = session.state.annotations.reversed().first { mark in
-                if mark.kind == .arrow {
-                    let a = viewPoint(mark.start), b = viewPoint(mark.end)
-                    let dx = b.x - a.x, dy = b.y - a.y, length = dx * dx + dy * dy
-                    let t = length > 0 ? min(1, max(0, ((view.x-a.x)*dx + (view.y-a.y)*dy) / length)) : 0
-                    return hypot(view.x-a.x-t*dx, view.y-a.y-t*dy) < 8
-                }
-                return viewRect(mark.rect).insetBy(dx: -6, dy: -6).contains(view)
-            }
+            let hit = session.state.annotations.reversed().first { hits($0, at: view) }
             session.selectedID = hit?.id
             if let hit {
                 session.colorHex = hit.colorHex; session.lineWidth = hit.lineWidth; session.fontSize = hit.fontSize
@@ -322,14 +340,17 @@ final class EditorCanvas: NSView, NSTextViewDelegate {
         }
         guard let initialMark, let index = session.state.annotations.firstIndex(where: { $0.id == initialMark.id }) else { return }
         var mark = initialMark
-        if drawingNew { mark.end = point }
-        else if let resizeHandle {
-            if mark.kind == .arrow {
+        let constrainCircle = mark.kind == .ellipse && event.modifierFlags.contains(.shift)
+        if drawingNew {
+            mark.end = constrainCircle ? squareCorner(from: mark.start, toward: point) : point
+        } else if let resizeHandle {
+            if mark.kind.usesEndpoints {
                 if resizeHandle == 0 { mark.start = point } else { mark.end = point }
             } else {
                 let anchor = corners(initialMark.rect)[3-resizeHandle]
-                mark.start = CGPoint(x: min(anchor.x, point.x), y: min(anchor.y, point.y))
-                mark.end = CGPoint(x: max(anchor.x, point.x), y: max(anchor.y, point.y))
+                let corner = constrainCircle ? squareCorner(from: anchor, toward: point) : point
+                mark.start = CGPoint(x: min(anchor.x, corner.x), y: min(anchor.y, corner.y))
+                mark.end = CGPoint(x: max(anchor.x, corner.x), y: max(anchor.y, corner.y))
             }
         }
         else {
@@ -344,7 +365,7 @@ final class EditorCanvas: NSView, NSTextViewDelegate {
         if panStart != nil { panStart = nil; window?.invalidateCursorRects(for: self); return }
         if drawingNew, let initialMark, let index = session.state.annotations.firstIndex(where: { $0.id == initialMark.id }) {
             let mark = session.state.annotations[index]
-            let tooSmall = mark.kind == .arrow ? hypot(mark.end.x - mark.start.x, mark.end.y - mark.start.y) < 2
+            let tooSmall = mark.kind.usesEndpoints ? hypot(mark.end.x - mark.start.x, mark.end.y - mark.start.y) < 2
                 : mark.rect.width < 2 || mark.rect.height < 2
             if tooSmall { session.state.annotations.remove(at: index); session.selectedID = nil }
         }
@@ -418,7 +439,7 @@ final class EditorCanvas: NSView, NSTextViewDelegate {
     private var activeHandles: [CGPoint] {
         if session.tool == .crop, let crop = session.pendingCrop { return corners(crop).map(viewPoint) }
         guard let mark = session.selected else { return [] }
-        return (mark.kind == .arrow ? [mark.start, mark.end] : corners(mark.rect)).map(viewPoint)
+        return handles(for: mark).map(viewPoint)
     }
 
     override func updateTrackingAreas() {
@@ -440,10 +461,15 @@ final class EditorCanvas: NSView, NSTextViewDelegate {
         if session.tool == .selectText { addCursorRect(bounds, cursor: .arrow); return }
         addCursorRect(bounds, cursor: session.tool == .select ? .arrow : session.tool == .text ? .iBeam : .crosshair)
         if session.tool == .select {
-            for mark in session.state.annotations { addCursorRect(viewRect(mark.rect), cursor: .openHand) }
+            for mark in session.state.annotations {
+                let rect = viewRect(mark.rect)
+                let radius = mark.kind == .line ? max(8, mark.lineWidth * scale / 2) : 0
+                addCursorRect(rect.insetBy(dx: -radius, dy: -radius), cursor: .openHand)
+            }
         } else if session.tool == .crop, let crop = session.pendingCrop { addCursorRect(viewRect(crop), cursor: .openHand) }
         for (index, point) in activeHandles.enumerated() {
-            let cursor = session.selected?.kind == .arrow ? NSCursor.crosshair : Self.resizeCursors[[0, 3].contains(index) ? 1 : 0]
+            let cursor = session.tool == .select && session.selected?.kind.usesEndpoints == true
+                ? NSCursor.crosshair : Self.resizeCursors[[0, 3].contains(index) ? 1 : 0]
             addCursorRect(CGRect(x: point.x - 10, y: point.y - 10, width: 20, height: 20), cursor: cursor)
         }
     }
