@@ -63,6 +63,7 @@ final class EditorSession: ObservableObject {
     private(set) var revision: UInt64 = 0
     @Published private(set) var image: CGImage? { didSet { revision &+= 1 } }
     @Published var historyShown = false
+    @Published var optionHeld = false
     var captureID: UUID?
     @Published var state = EditState() { didSet { if state != oldValue { revision &+= 1 }; updateHistory() } }
     @Published var style = BackgroundStyle() {

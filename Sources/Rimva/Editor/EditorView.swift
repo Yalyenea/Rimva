@@ -44,7 +44,21 @@ final class EditorWindow: NSWindow {
         }
     }
 
+    override func becomeKey() {
+        super.becomeKey()
+        session?.optionHeld = NSEvent.modifierFlags.contains(.option)
+    }
+
+    override func resignKey() {
+        super.resignKey()
+        session?.optionHeld = false
+    }
+
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .flagsChanged, let session {
+            let option = event.modifierFlags.contains(.option)
+            if session.optionHeld != option { session.optionHeld = option }
+        }
         // The window receives letters even before a canvas click gives it focus.
         // Text entry and modified menu commands keep their normal event handling.
         guard event.type == .keyDown, let session, session.image != nil, !session.historyShown,
@@ -218,6 +232,25 @@ private struct IconHelpBubble: View {
     }
 }
 
+struct CopyImageButton: View {
+    let optionHeld: Bool
+    var primary = false
+    var copy: (Bool) -> Void
+
+    var body: some View {
+        let title = primary ? L("复制成图") : L("复制截图")
+        IconButton(title: optionHeld ? L("压缩复制") : title,
+                   symbol: optionHeld ? "arrow.down.right.and.arrow.up.left" : "square.on.square",
+                   shortcut: primary ? (optionHeld ? "⌥⌘↵" : "⌘↵") : nil, primary: primary) {
+            copy(NSEvent.modifierFlags.contains(.option))
+        }
+        .contextMenu {
+            Button(title) { copy(false) }
+            Button(L("压缩复制")) { copy(true) }
+        }
+    }
+}
+
 struct EditorView: View {
     @ObservedObject var session: EditorSession
     @ObservedObject private var history: CaptureHistory
@@ -236,7 +269,7 @@ struct EditorView: View {
                 ZStack(alignment: .top) {
                     Color.rimvaCanvas
                     if session.historyShown {
-                        CaptureHistoryView(history: history, canReturnToEditor: session.image != nil,
+                        CaptureHistoryView(history: history, optionHeld: session.optionHeld, canReturnToEditor: session.image != nil,
                                            back: { controller.setHistoryShown(false) }, capture: controller.showCaptureLauncher,
                                            open: controller.openCapture, copy: controller.copyCapture,
                                            refresh: controller.refreshCaptureHistory)
@@ -248,7 +281,7 @@ struct EditorView: View {
                             Spacer()
                             HStack(spacing: 5) {
                                 if session.clipboardIsStale {
-                                    Button(L("重新复制"), action: controller.copyImage)
+                                    Button(L("重新复制")) { controller.copyImage(compressed: NSEvent.modifierFlags.contains(.option)) }
                                         .font(.system(size: 11)).lineLimit(1).fixedSize()
                                         .buttonStyle(.plain).foregroundStyle(Color(nsColor: preferences.palette.accentText))
                                         .padding(.horizontal, 8).frame(height: 26)
@@ -335,7 +368,8 @@ struct EditorView: View {
                 }
             IconButton(title: L("复制文字"), symbol: "text.viewfinder", shortcut: "⇧⌘C", busy: session.isCopyingText,
                        action: controller.copyText).disabled(session.image == nil || session.historyShown)
-            IconButton(title: L("复制成图"), symbol: "square.on.square", shortcut: "⌘↵", primary: true, action: controller.copyImage).disabled(session.image == nil || session.historyShown)
+            CopyImageButton(optionHeld: session.optionHeld, primary: true, copy: controller.copyImage)
+                .disabled(session.image == nil || session.historyShown)
         }.padding(.horizontal, EditorToolbarMetrics.horizontalInset).frame(height: EditorToolbarMetrics.height).background(Color.rimvaSurface)
     }
     private var divider: some View { Rectangle().fill(Color(nsColor: preferences.palette.separator)).frame(width: 1, height: 14).padding(.horizontal, 4) }

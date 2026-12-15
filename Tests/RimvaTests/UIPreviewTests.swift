@@ -61,11 +61,10 @@ final class UIPreviewTests: XCTestCase {
                 for appearance in [AppAppearance.light, .dark] {
                     preferences.appearance = appearance
                     let feedback = CaptureFeedback()
-                    for copied in [true, false] {
-                        feedback.show(copied: copied, edit: {})
-                        let title = copied ? L("已复制") : L("已保存")
+                    for (kind, title) in [("copied", L("已复制")), ("saved", L("已保存")),
+                                          ("compressed", L("已压缩复制 · %@", "386 KB"))] {
+                        feedback.show(message: title, edit: {})
                         let feedbackView = try XCTUnwrap(NSApp.windows.first { $0.title == title && $0.isVisible }?.contentView)
-                        let kind = copied ? "copied" : "saved"
                         try saveView(feedbackView, to: output.appendingPathComponent("\(kind)-\(theme.rawValue)-\(code)-\(appearance.rawValue).png"))
                         feedback.close()
                     }
@@ -126,7 +125,7 @@ final class UIPreviewTests: XCTestCase {
         defaults.setVolatileDomain([
             "defaultStyle": try JSONEncoder().encode(style), "theme": "rosePine",
             "appearance": "light", "appLanguage": "en", "saveFolder": "/Pictures/Screenshots",
-            "automaticSave": false, "automaticCopy": false, "includesCursor": false,
+            "automaticSave": false, "automaticCopy": true, "compressAutomaticCopy": true, "includesCursor": false,
             "backgroundImagePaths": [day.path, night.path], "backgroundFolderPaths": [String](),
             "captureShortcut": Data(), "captureShortcut.window": Data(),
             "captureShortcut.fullScreen": Data(), "captureShortcut.scrolling": Data(),

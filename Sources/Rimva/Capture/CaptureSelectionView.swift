@@ -7,7 +7,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     private static let textPadding: CGFloat = 8
 
     var onActivate: (() -> Void)?
-    var onConfirm: ((Bool) -> Void)?
+    var onConfirm: ((CaptureAction) -> Void)?
     var onCopyText: (() -> Void)?
     var onCancel: (() -> Void)?
     var elementLookup: ((Int, NSPoint, @escaping (CaptureElementLookup.Hit?) -> Void) -> Void)? { didSet { refreshLabels() } }
@@ -149,7 +149,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         copyTextButton.isHidden = isScrollingMode || isWindowMode || isRecordingMode
         (confirmButton.cell as? CaptureActionCell)?.symbol = isRecordingMode ? "record.circle" : "viewfinder"
         confirmButton.title = isRecordingMode ? L("开始录制") : isScrollingMode ? L("开始") : L("截图")
-        confirmButton.toolTip = isScrollingMode || isRecordingMode ? L("按回车开始") : L("按回车截图")
+        confirmButton.toolTip = isScrollingMode || isRecordingMode ? L("按回车开始") : L("按回车截图，按 ⌥⌘↵ 压缩复制")
         ratioButtons.first?.title = L("自由")
         widthField.setAccessibilityLabel(L("宽度（像素）"))
         heightField.setAccessibilityLabel(L("高度（像素）"))
@@ -373,7 +373,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         if isWindowMode {
             // Resolve the target at the click, even if no hover event arrived first.
             updateWindowSelection(at: point)
-            confirmSelection()
+            confirm(using: event.modifierFlags)
             return
         }
         startPoint = point
@@ -396,7 +396,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
                 return
             }
             if selection.contains(point) {
-                if event.clickCount == 2 { confirmSelection(); return }
+                if event.clickCount == 2 { confirm(using: event.modifierFlags); return }
                 drag = .move
                 NSCursor.closedHand.set()
                 return
@@ -676,8 +676,13 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         ratioButton.isEnabled = !isRecognizing
         refreshLabels()
     }
-    @objc private func editSelection() { if canConfirm { onConfirm?(true) } else { NSSound.beep() } }
-    @objc private func confirmSelection() { if canConfirm { onConfirm?(false) } else { NSSound.beep() } }
+    @objc private func editSelection() { if canConfirm { onConfirm?(.edit) } else { NSSound.beep() } }
+    @objc private func confirmSelection() { confirm(using: NSEvent.modifierFlags) }
+
+    private func confirm(using flags: NSEvent.ModifierFlags) {
+        guard canConfirm else { NSSound.beep(); return }
+        onConfirm?(flags.contains(.option) ? .compressed : .capture)
+    }
 }
 
 @MainActor

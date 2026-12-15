@@ -5,10 +5,11 @@ import RimvaCore
 import UniformTypeIdentifiers
 
 enum ExportError: LocalizedError {
-    case encoding, clipboard, unreadable, undecodable
+    case encoding, jpegEncoding, clipboard, unreadable, undecodable
     var errorDescription: String? {
         switch self {
         case .encoding: L("无法生成 PNG 图片。")
+        case .jpegEncoding: L("无法生成 JPEG 图片。")
         case .clipboard: L("剪贴板暂时不可用，请重试。")
         case .unreadable: L("无法读取这张图片，请选择 PNG 或 JPEG。")
         case .undecodable: L("无法解码这张图片。")
@@ -18,20 +19,25 @@ enum ExportError: LocalizedError {
 
 enum ImageExporter {
     static func png(_ image: CGImage) throws -> Data {
+        try encode(image, as: .png)
+    }
+
+    static func encode(_ image: CGImage, as type: UTType, properties: [CFString: Any] = [:]) throws -> Data {
         let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else { throw ExportError.encoding }
-        CGImageDestinationAddImage(destination, image, nil)
-        guard CGImageDestinationFinalize(destination) else { throw ExportError.encoding }
+        let error = type == .jpeg ? ExportError.jpegEncoding : .encoding
+        guard let destination = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil) else { throw error }
+        CGImageDestinationAddImage(destination, image, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { throw error }
         return data as Data
     }
 
     @MainActor static func copy(_ image: CGImage) throws {
-        try copy(png: png(image))
+        try copy(ClipboardImage.make(image, quality: nil))
     }
 
-    @MainActor static func copy(png data: Data) throws {
+    @MainActor static func copy(_ output: ClipboardImage) throws {
         NSPasteboard.general.clearContents()
-        guard NSPasteboard.general.setData(data, forType: .png) else { throw ExportError.clipboard }
+        guard NSPasteboard.general.setData(output.data, forType: output.type) else { throw ExportError.clipboard }
     }
 
     @MainActor static func copy(text: String) throws {
@@ -88,7 +94,7 @@ enum ImageExporter {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             throw ExportError.unreadable
         }
-        return try read(source, allowedTypes: [.png, .tiff])
+        return try read(source, allowedTypes: [.png, .jpeg, .tiff])
     }
 
     private static func read(_ source: CGImageSource, allowedTypes: [UTType]) throws -> CGImage {

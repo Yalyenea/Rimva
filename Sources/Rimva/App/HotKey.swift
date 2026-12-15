@@ -12,11 +12,12 @@ final class CaptureKeySession {
     private let signature: OSType
     private var handler: EventHandlerRef?
     private var references: [EventHotKeyRef] = []
-    private var action: ((UInt32) -> Void)?
+    private static let commandOption = UInt32(cmdKey | optionKey)
+    private var action: ((UInt32, Bool) -> Void)?
 
     init(signature: OSType) { self.signature = signature }
 
-    func start(_ keys: [UInt32], action: @escaping (UInt32) -> Void) throws {
+    func start(_ keys: [UInt32], commandOptionKeys: [UInt32] = [], action: @escaping (UInt32, Bool) -> Void) throws {
         stop()
         self.action = action
         do {
@@ -31,15 +32,16 @@ final class CaptureKeySession {
                 let session = Unmanaged<CaptureKeySession>.fromOpaque(data).takeUnretainedValue()
                 return MainActor.assumeIsolated {
                     guard id.signature == session.signature else { return OSStatus(eventNotHandledErr) }
-                    session.action?(id.id)
+                    session.action?(id.id & ~CaptureKeySession.commandOption, id.id & CaptureKeySession.commandOption != 0)
                     return noErr
                 }
             }, 1, &type, pointer, &handler)
             guard status == noErr else { throw CaptureKeyFailure(status: status) }
-            for key in keys {
+            // Virtual key codes fit in the low byte. Preserve the modifiers in the ID until dispatch.
+            for (key, modifiers) in keys.map({ ($0, UInt32(0)) }) + commandOptionKeys.map({ ($0, Self.commandOption) }) {
                 var reference: EventHotKeyRef?
-                let id = EventHotKeyID(signature: signature, id: key)
-                let status = RegisterEventHotKey(key, 0, id, GetEventDispatcherTarget(),
+                let id = EventHotKeyID(signature: signature, id: key | modifiers)
+                let status = RegisterEventHotKey(key, modifiers, id, GetEventDispatcherTarget(),
                                                 OptionBits(kEventHotKeyExclusive), &reference)
                 guard status == noErr, let reference else { throw CaptureKeyFailure(status: status) }
                 references.append(reference)

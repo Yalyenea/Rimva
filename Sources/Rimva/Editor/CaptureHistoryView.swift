@@ -4,11 +4,12 @@ import RimvaCore
 
 struct CaptureHistoryView: View {
     @ObservedObject var history: CaptureHistory
+    var optionHeld: Bool
     var canReturnToEditor: Bool
     var back: () -> Void
     var capture: () -> Void
     var open: (CaptureHistory.Entry) -> Void
-    var copy: (CaptureHistory.Entry) -> Void
+    var copy: (CaptureHistory.Entry, Bool) -> Void
     var refresh: () -> Void
     @ObservedObject private var preferences = Preferences.shared
 
@@ -40,7 +41,8 @@ struct CaptureHistoryView: View {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 180, maximum: 280), spacing: 12)], spacing: 12) {
                         ForEach(history.entries) { entry in
-                            CaptureHistoryCard(history: history, entry: entry, open: { open(entry) }, copy: { copy(entry) })
+                            CaptureHistoryCard(history: history, entry: entry, optionHeld: optionHeld,
+                                               open: { open(entry) }, copy: { copy(entry, $0) })
                         }
                     }
                     .padding(.horizontal, 18).padding(.bottom, 18)
@@ -56,8 +58,9 @@ struct CaptureHistoryView: View {
 private struct CaptureHistoryCard: View {
     let history: CaptureHistory
     let entry: CaptureHistory.Entry
+    var optionHeld: Bool
     var open: () -> Void
-    var copy: () -> Void
+    var copy: (Bool) -> Void
     @State private var thumbnail: NSImage?
     @State private var error: String?
     @State private var hovered = false
@@ -84,7 +87,7 @@ private struct CaptureHistoryCard: View {
                 Text(date).font(.system(size: 10)).lineLimit(1)
                     .foregroundStyle(Color(nsColor: preferences.palette.secondary))
                 Spacer(minLength: 0)
-                IconButton(title: L("复制截图"), symbol: "square.on.square", action: copy)
+                CopyImageButton(optionHeld: optionHeld, copy: copy)
             }
             .padding(.horizontal, 8).frame(height: 34)
             .background(Color.rimvaSurface)

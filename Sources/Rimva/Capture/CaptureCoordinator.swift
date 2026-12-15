@@ -7,9 +7,13 @@ enum CaptureMode {
     case region, window, fullScreen, scrolling, recording
 }
 
+enum CaptureAction {
+    case capture, edit, compressed
+}
+
 @MainActor
 final class CaptureCoordinator {
-    var onCapture: ((CGImage, Bool, CGRect?, CGRect?) -> Void)?
+    var onCapture: ((CGImage, CaptureAction, CGRect?, CGRect?) -> Void)?
     var onRecordingEnd: ((Result<URL?, Error>) -> Void)?
     var onCancel: (() -> Void)?
     var onError: ((Error) -> Void)?
@@ -172,11 +176,11 @@ final class CaptureCoordinator {
                 self.activeView = view
                 self.views.filter { $0 !== view }.forEach { $0.clearSelection() }
             }
-            view.onConfirm = { [weak self, weak view] opensEditor in
+            view.onConfirm = { [weak self, weak view] action in
                 guard let self, let view else { return }
                 if self.mode == .window {
                     guard let index = view.selectedWindowIndex else { NSSound.beep(); return }
-                    self.captureWindow(selectable[index], opensEditor: opensEditor)
+                    self.captureWindow(selectable[index], action: action)
                     return
                 }
                 if self.mode == .scrolling {
@@ -191,7 +195,7 @@ final class CaptureCoordinator {
                 }
                 guard let image = view.selectedImage() else { NSSound.beep(); return }
                 let frame = view.selectedRect?.offsetBy(dx: screen.frame.minX, dy: screen.frame.minY)
-                self.finish(image, opensEditor: opensEditor, sourceFrame: frame)
+                self.finish(image, action: action, sourceFrame: frame)
             }
             view.onCancel = { [weak self] in self?.cancel() }
             view.onCopyText = { [weak self, weak view] in
@@ -244,7 +248,7 @@ final class CaptureCoordinator {
         if mode == .window || mode == .scrolling {
             // Hover selection accepts Return without making Rimva's windows key.
             let keys: [UInt32] = mode == .window ? [53, 36, 76, 49] : [53, 36, 76]
-            try windowKeys.start(keys) { [weak self] key in
+            try windowKeys.start(keys, commandOptionKeys: mode == .window ? [36, 76] : []) { [weak self] key, compressed in
                 guard let self else { return }
                 switch key {
                 case 53: self.cancel()
@@ -254,7 +258,7 @@ final class CaptureCoordinator {
                         view.window?.makeFirstResponder(view)
                         return
                     }
-                    if self.activeView?.canConfirm == true { self.activeView?.onConfirm?(false) }
+                    if self.activeView?.canConfirm == true { self.activeView?.onConfirm?(compressed ? .compressed : .capture) }
                     else { NSSound.beep() }
                 }
             }
@@ -271,7 +275,7 @@ final class CaptureCoordinator {
                 if event.window?.firstResponder is NSTextView { return event }
                 switch event.keyCode {
                 case 36, 76:
-                    if self.activeView?.canConfirm == true { self.activeView?.onConfirm?(false) }
+                    if self.activeView?.canConfirm == true { self.activeView?.onConfirm?(event.modifierFlags.contains(.option) ? .compressed : .capture) }
                     else { NSSound.beep() }
                     return nil
                 case 49:
@@ -317,7 +321,7 @@ final class CaptureCoordinator {
         start(next, includesCursor: cursor)
     }
 
-    private func captureWindow(_ window: SCWindow, opensEditor: Bool) {
+    private func captureWindow(_ window: SCWindow, action: CaptureAction) {
         guard let id = sessionID else { return }
         let sourceFrame = CGRect(x: window.frame.minX, y: (NSScreen.screens.first?.frame.maxY ?? 0) - window.frame.maxY,
                                  width: window.frame.width, height: window.frame.height)
@@ -328,7 +332,7 @@ final class CaptureCoordinator {
                 let result = try await NativeWindowCapture.capture(of: window.windowID, includesCursor: self.includesCursor)
                 try Task.checkCancellation()
                 guard self.sessionID == id else { return }
-                self.finish(result.image, opensEditor: opensEditor, windowBounds: result.windowBounds, sourceFrame: sourceFrame)
+                self.finish(result.image, action: action, windowBounds: result.windowBounds, sourceFrame: sourceFrame)
             } catch is CancellationError {
                 // Cancellation already released the capture session.
             } catch {
@@ -339,9 +343,9 @@ final class CaptureCoordinator {
         }
     }
 
-    private func finish(_ image: CGImage, opensEditor: Bool = false, windowBounds: CGRect? = nil, sourceFrame: CGRect? = nil) {
+    private func finish(_ image: CGImage, action: CaptureAction, windowBounds: CGRect? = nil, sourceFrame: CGRect? = nil) {
         cleanUp()
-        onCapture?(image, opensEditor, windowBounds, sourceFrame)
+        onCapture?(image, action, windowBounds, sourceFrame)
     }
 
     private func beginScrolling(screen: NSScreen, region: NSRect) {
@@ -354,8 +358,8 @@ final class CaptureCoordinator {
         // activating its application (which can switch to another Space).
         let session = ScrollingCaptureSession(screen: screen, region: region, includesCursor: includesCursor)
         let sourceFrame = region.offsetBy(dx: screen.frame.minX, dy: screen.frame.minY)
-        session.onComplete = { [weak self] image, opensEditor in
-            self?.finish(image, opensEditor: opensEditor, sourceFrame: sourceFrame)
+        session.onComplete = { [weak self] image, action in
+            self?.finish(image, action: action, sourceFrame: sourceFrame)
         }
         session.onCancel = { [weak self] in self?.cancel() }
         session.onReselect = { [weak self] in

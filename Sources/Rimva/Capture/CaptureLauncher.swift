@@ -19,8 +19,8 @@ final class CaptureLauncher: NSObject {
     func show(on screen: NSScreen?, openSettings: @escaping () -> Void, openEditor: @escaping () -> Void,
               choose: @escaping (CaptureMode) -> Void) throws {
         close()
-        try keys.start([18, 19, 20, 21, 23, 22, 26, 83, 84, 85, 86, 87, 88, 89, 36, 76, 53]) { [weak self] in
-            self?.handleShortcut($0)
+        try keys.start([18, 19, 20, 21, 23, 22, 26, 83, 84, 85, 86, 87, 88, 89, 36, 76, 53]) { [weak self] key, _ in
+            self?.handleShortcut(key)
         }
         self.choose = choose
         self.openEditor = openEditor

@@ -9,7 +9,7 @@ import SwiftUI
 /// Capture intermediate frames too: waiting for a pause loses overlap during a fast scroll.
 @MainActor
 final class ScrollingCaptureSession {
-    var onComplete: ((CGImage, Bool) -> Void)?
+    var onComplete: ((CGImage, CaptureAction) -> Void)?
     var onCancel: (() -> Void)?
     var onError: ((Error) -> Void)?
     var onReselect: (() -> Void)?
@@ -44,7 +44,9 @@ final class ScrollingCaptureSession {
         captureTask = Task { [weak self] in
             guard let self else { return }
             do {
-                try self.keys.start([53]) { [weak self] _ in self?.onCancel?() }
+                try self.keys.start([53], commandOptionKeys: [36, 76]) { [weak self] _, compressed in
+                    if compressed { self?.finish(.compressed) } else { self?.onCancel?() }
+                }
                 // Allow AppKit to remove the frozen selection before the first live frame.
                 try await Task.sleep(for: .milliseconds(120))
                 // Our panels must exist during enumeration even when the editor is closed,
@@ -206,7 +208,7 @@ final class ScrollingCaptureSession {
         }
     }
 
-    private func finish(opensEditor: Bool = false) {
+    private func finish(_ action: CaptureAction) {
         guard running, !progress.busy, progress.frames > 0, let buffer else { return }
         progress.busy = true
         finishTask = Task { [weak self] in
@@ -221,7 +223,7 @@ final class ScrollingCaptureSession {
                 try Task.checkCancellation()
                 guard self.running else { return }
                 self.stop()
-                self.onComplete?(image, opensEditor)
+                self.onComplete?(image, action)
             } catch is CancellationError {
             } catch {
                 guard self.running else { return }
@@ -268,7 +270,8 @@ final class ScrollingCaptureSession {
         panel.appearance = Preferences.shared.appearance.native
         panel.title = L("长截屏")
         panel.contentView = NSHostingView(rootView: ScrollCaptureToolbar(progress: progress,
-            finish: { [weak self] in self?.finish() }, edit: { [weak self] in self?.finish(opensEditor: true) },
+            finish: { [weak self] in self?.finish(NSEvent.modifierFlags.contains(.option) ? .compressed : .capture) },
+            edit: { [weak self] in self?.finish(.edit) },
             cancel: { [weak self] in self?.onCancel?() }, reselect: { [weak self] in self?.onReselect?() })
             .ignoresSafeArea())
         toolbar = panel
@@ -481,6 +484,7 @@ private struct ScrollCaptureToolbar: View {
                         .frame(maxWidth: .infinity)
                 }
                     .buttonStyle(ThemedActionStyle(prominent: true)).disabled(progress.busy || progress.frames == 0)
+                    .help(L("压缩复制") + " (⌥⌘↵)")
             }
         }
         .padding(12)

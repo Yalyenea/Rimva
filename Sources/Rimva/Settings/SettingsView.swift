@@ -121,6 +121,19 @@ struct SettingsView: View {
                 Toggle(L("自动复制"), isOn: $preferences.automaticCopy)
                     .labelsHidden().toggleStyle(ThemedToggleStyle())
             }
+            if preferences.automaticCopy {
+                settingsRow(L("复制方式")) {
+                    ThemedSegments(selection: $preferences.compressAutomaticCopy, values: [false, true]) {
+                        Text($0 ? L("压缩") : L("原图"))
+                    }.frame(width: optionWidth).accessibilityLabel(L("复制方式"))
+                }
+                if preferences.compressAutomaticCopy {
+                    settingsRow(L("压缩程度")) {
+                        ThemedSegments(selection: $preferences.copyQuality, values: CopyQuality.allCases) { Text($0.title) }
+                            .frame(width: optionWidth).accessibilityLabel(L("压缩程度"))
+                    }
+                }
+            }
             settingsRow(L("截图后打开编辑器")) {
                 Toggle(L("截图后打开编辑器"), isOn: $preferences.opensEditorAfterCapture)
                     .labelsHidden().toggleStyle(ThemedToggleStyle())

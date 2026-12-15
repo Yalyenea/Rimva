@@ -7,10 +7,6 @@ final class CaptureFeedback {
     private var panel: NSPanel?
     private var dismissTask: Task<Void, Never>?
 
-    func show(copied: Bool, edit: @escaping () -> Void) {
-        show(message: copied ? L("已复制") : L("已保存"), edit: edit)
-    }
-
     func show(message: String, edit: (() -> Void)? = nil) {
         close()
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }

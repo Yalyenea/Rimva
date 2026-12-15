@@ -78,8 +78,8 @@ final class ImageInputTests: XCTestCase {
         }
     }
 
-    func testClipboardReadsPNGAndTIFF() throws {
-        for type in [UTType.png, .tiff] {
+    func testClipboardReadsPNGJPEGAndTIFF() throws {
+        for type in [UTType.png, .jpeg, .tiff] {
             let image = try ImageExporter.read(data: encodedImage(type: type))
             XCTAssertEqual(image.width, 3)
             XCTAssertEqual(image.height, 2)

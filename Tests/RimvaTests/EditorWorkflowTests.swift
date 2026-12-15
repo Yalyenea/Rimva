@@ -104,7 +104,7 @@ final class EditorWorkflowTests: XCTestCase {
         XCTAssertNil(controller.session.image, "Settings must open without reopening the last capture")
         let settings = try XCTUnwrap(NSApp.windows.first { $0.title == L("Rimva 设置") && $0.isVisible })
         settings.close()
-        controller.finishCapture(try image(), opensEditor: true)
+        controller.finishCapture(try image(), action: .edit)
         await controller.waitForPendingWork()
         XCTAssertNotNil(controller.session.image)
         XCTAssertTrue(window.isVisible)
@@ -127,7 +127,7 @@ final class EditorWorkflowTests: XCTestCase {
         controller.session.checkpoint()
         controller.session.state.crop = CGRect(x: 4, y: 4, width: 50, height: 50)
         let edited = controller.session.state
-        controller.finishCapture(try image(width: 400), opensEditor: true, expectedRevision: startedAt)
+        controller.finishCapture(try image(width: 400), action: .edit, expectedRevision: startedAt)
         await controller.waitForPendingWork()
         await history.flush()
         XCTAssertTrue(controller.session.image === original)
@@ -323,6 +323,67 @@ final class EditorWorkflowTests: XCTestCase {
         XCTAssertEqual(controller.session.image?.width, captured.width, "Reopening must not depend on the clipboard")
         XCTAssertEqual(controller.session.image?.height, captured.height)
         XCTAssertFalse(feedback.isVisible)
+    }
+
+    @MainActor func testCompressedCopyKeepsOriginalForSavingAndHistory() async throws {
+        let prefs = Preferences.shared
+        let previous = (prefs.automaticCopy, prefs.automaticSave, prefs.compressAutomaticCopy,
+                        prefs.copyQuality, prefs.opensEditorAfterCapture, prefs.lastSavedURL)
+        let board = NSPasteboard.general
+        let items = (board.pasteboardItems ?? []).map { item in
+            let copy = NSPasteboardItem()
+            for type in item.types {
+                if let data = item.data(forType: type) { copy.setData(data, forType: type) }
+            }
+            return copy
+        }
+        defer {
+            (prefs.automaticCopy, prefs.automaticSave, prefs.compressAutomaticCopy,
+             prefs.copyQuality, prefs.opensEditorAfterCapture, prefs.lastSavedURL) = previous
+            board.clearContents()
+            if !items.isEmpty { board.writeObjects(items) }
+        }
+        prefs.automaticCopy = true
+        prefs.automaticSave = true
+        prefs.compressAutomaticCopy = true
+        prefs.copyQuality = .small
+        prefs.opensEditorAfterCapture = false
+        prefs.defaultStyle = BackgroundStyle(enabled: false, rounded: false)
+        let history = makeHistory()
+        let controller = AppController(hotKey: HotKey(registersShortcuts: false), history: history)
+        let source = try image(width: 2560, height: 1440)
+        controller.finishCapture(source)
+        await controller.waitForPendingWork()
+        let saved = try ImageExporter.read(XCTUnwrap(prefs.lastSavedURL))
+        XCTAssertEqual(saved.width, 2560)
+        let entry = try XCTUnwrap(history.entries.first)
+        let original = try await history.image(for: entry)
+        XCTAssertEqual(original.width, 2560)
+        let copy = try ImageExporter.read(data: XCTUnwrap(board.data(forType: .png)))
+        XCTAssertEqual(copy.width, 1280)
+        XCTAssertEqual(copy.height, 720)
+
+        prefs.automaticCopy = false
+        prefs.automaticSave = false
+        prefs.compressAutomaticCopy = false
+        prefs.copyQuality = .balanced
+        controller.finishCapture(source, action: .compressed)
+        await controller.waitForPendingWork()
+        XCTAssertEqual(try ImageExporter.read(data: XCTUnwrap(board.data(forType: .png))).width, 1920)
+        XCTAssertFalse(prefs.automaticCopy)
+        XCTAssertFalse(prefs.compressAutomaticCopy)
+        controller.copyCapture(entry, compressed: true)
+        await controller.waitForPendingWork()
+        XCTAssertEqual(try ImageExporter.read(data: XCTUnwrap(board.data(forType: .png))).width, 1920)
+        controller.session.load(source)
+        controller.session.style = prefs.defaultStyle
+        controller.copyImage()
+        await controller.waitForPendingWork()
+        XCTAssertEqual(try ImageExporter.read(data: XCTUnwrap(board.data(forType: .png))).width, 2560)
+        controller.copyImage(compressed: true)
+        try ImageExporter.copy(text: "New copy")
+        await controller.waitForPendingWork()
+        XCTAssertEqual(board.string(forType: .string), "New copy")
     }
 
     @MainActor func testArchivedQuickCaptureReleasesPixelsAndReopensAtTheSameWindowSize() async throws {
@@ -908,7 +969,7 @@ final class EditorWorkflowTests: XCTestCase {
                                         windowRects: [CGRect(x: 20, y: 20, width: 100, height: 100),
                                                       CGRect(x: 150, y: 20, width: 100, height: 100)])
         view.isWindowMode = true
-        var actions: [Bool] = []
+        var actions: [CaptureAction] = []
         view.onConfirm = { actions.append($0) }
         view.updateWindowSelection(at: CGPoint(x: 180, y: 40))
         XCTAssertEqual(view.selectedRect, CGRect(x: 150, y: 20, width: 100, height: 100))
@@ -920,7 +981,7 @@ final class EditorWorkflowTests: XCTestCase {
                                                     modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
                                                     eventNumber: 0, clickCount: 1, pressure: 1))
         view.mouseDown(with: click)
-        XCTAssertEqual(actions, [false], "One click captures without opening the editor explicitly")
+        XCTAssertEqual(actions, [.capture], "One click captures without opening the editor explicitly")
         XCTAssertEqual(view.selectedRect, CGRect(x: 20, y: 20, width: 100, height: 100))
         XCTAssertEqual(view.selectedWindowIndex, 0)
         XCTAssertNil(view.selectedImage(), "Window capture must use its native window instead of cropping the desktop")
@@ -929,9 +990,15 @@ final class EditorWorkflowTests: XCTestCase {
                                                          modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
                                                          eventNumber: 0, clickCount: 1, pressure: 1))
         view.mouseDown(with: emptyClick)
-        XCTAssertEqual(actions, [false], "Clicking outside a window cannot capture the previous hover target")
+        XCTAssertEqual(actions, [.capture], "Clicking outside a window cannot capture the previous hover target")
         XCTAssertNil(view.selectedRect)
         XCTAssertNil(view.selectedWindowIndex)
+
+        let optionClick = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: click.locationInWindow,
+                                                          modifierFlags: .option, timestamp: 0, windowNumber: 0, context: nil,
+                                                          eventNumber: 0, clickCount: 1, pressure: 1))
+        view.mouseDown(with: optionClick)
+        XCTAssertEqual(actions.last, .compressed)
 
         view.isWindowMode = false
         XCTAssertFalse(toolbar.isHidden, "Area selection keeps its confirmation controls")

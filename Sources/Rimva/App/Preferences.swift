@@ -36,6 +36,8 @@ final class Preferences: ObservableObject {
         }
     }
     @Published var automaticCopy: Bool { didSet { storage.set(automaticCopy, forKey: "automaticCopy") } }
+    @Published var compressAutomaticCopy: Bool { didSet { storage.set(compressAutomaticCopy, forKey: "compressAutomaticCopy") } }
+    @Published var copyQuality: CopyQuality { didSet { storage.set(copyQuality.rawValue, forKey: "copyQuality") } }
     @Published var automaticSave: Bool { didSet { storage.set(automaticSave, forKey: "automaticSave") } }
     @Published var opensEditorAfterCapture: Bool { didSet { storage.set(opensEditorAfterCapture, forKey: "opensEditorAfterCapture") } }
     @Published var hidesMenuBarIcon: Bool { didSet { storage.set(hidesMenuBarIcon, forKey: "hidesMenuBarIcon") } }
@@ -74,6 +76,8 @@ final class Preferences: ObservableObject {
         appearance = AppAppearance(rawValue: storage.string(forKey: "appearance") ?? "system") ?? .system
         theme = AppTheme(rawValue: storage.string(forKey: "theme") ?? "rosePine") ?? .rosePine
         automaticCopy = storage.bool(forKey: "automaticCopy")
+        compressAutomaticCopy = storage.bool(forKey: "compressAutomaticCopy")
+        copyQuality = storage.string(forKey: "copyQuality").flatMap(CopyQuality.init(rawValue:)) ?? .balanced
         automaticSave = storage.bool(forKey: "automaticSave")
         opensEditorAfterCapture = storage.bool(forKey: "opensEditorAfterCapture")
         hidesMenuBarIcon = storage.bool(forKey: "hidesMenuBarIcon")

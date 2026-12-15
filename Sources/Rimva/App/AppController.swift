@@ -91,8 +91,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         shortcutSubscription = hotKey.$combinations.dropFirst().sink { [weak self] combinations in
             self?.updateStatusMenuShortcuts(combinations)
         }
-        capture.onCapture = { [weak self] image, opensEditor, bounds, sourceFrame in
-            self?.finishCapture(image, opensEditor: opensEditor, windowBounds: bounds, sourceFrame: sourceFrame)
+        capture.onCapture = { [weak self] image, action, bounds, sourceFrame in
+            self?.finishCapture(image, action: action, windowBounds: bounds, sourceFrame: sourceFrame)
         }
         capture.onRecordingEnd = { [weak self] result in
             guard let self else { return }
@@ -161,26 +161,30 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
     }
 
-    func finishCapture(_ image: CGImage, opensEditor: Bool = false, windowBounds: CGRect? = nil,
+    func finishCapture(_ image: CGImage, action: CaptureAction = .capture, windowBounds: CGRect? = nil,
                        expectedRevision: UInt64? = nil, sourceFrame: CGRect? = nil) {
         historyImageTask?.cancel()
         historyCopyTask?.cancel()
         let revision = expectedRevision ?? captureRevision ?? session.revision
         let style = preferences.defaultStyle
         let appearance = preferences.renderAppearance
-        let copy = preferences.automaticCopy
+        let copy = action == .compressed || preferences.automaticCopy
+        let compress = action == .compressed || (copy && preferences.compressAutomaticCopy)
+        let quality = compress ? preferences.copyQuality : nil
+        let boardVersion = NSPasteboard.general.changeCount
         clipboardRevision &+= 1
         let clipboardVersion = clipboardRevision
         let save = preferences.automaticSave
         let folder = preferences.saveFolder
-        let open = opensEditor || preferences.opensEditorAfterCapture
+        let open = action == .edit || preferences.opensEditorAfterCapture
         // Serialize completed captures without dropping a frame or overlapping large exports.
         let previous = captureOutputTask
         captureOutputTask = Task {
             await previous?.value
             await self.processCapture(image, windowBounds: windowBounds, revision: revision,
-                                      style: style, appearance: appearance, copy: copy, save: save,
-                                      folder: folder, open: open, clipboardVersion: clipboardVersion, sourceFrame: sourceFrame)
+                                      style: style, appearance: appearance, copy: copy, quality: quality, save: save,
+                                      boardVersion: boardVersion, folder: folder, open: open,
+                                      clipboardVersion: clipboardVersion, sourceFrame: sourceFrame)
         }
     }
 
@@ -194,39 +198,40 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     private func processCapture(_ image: CGImage, windowBounds: CGRect?, revision: UInt64,
                                 style: RimvaCore.BackgroundStyle, appearance: RenderAppearance,
-                                copy: Bool, save: Bool, folder: URL, open: Bool, clipboardVersion: UInt64,
+                                copy: Bool, quality: CopyQuality?, save: Bool, boardVersion: Int,
+                                folder: URL, open: Bool, clipboardVersion: UInt64,
                                 sourceFrame: CGRect?) async {
         var outputError: Error?
-        var copied = false
-        var saved = false
+        var copyMessage: String?
         var savedFile: URL?
-        var output: Data?
+        var saveData: Data?
         if copy || save {
             do {
-                output = try await Task.detached(priority: .userInitiated) {
+                let (png, result) = try await Task.detached(priority: .userInitiated) {
                     try autoreleasepool {
-                        try ImageExporter.png(ImageRenderer.render(image: image, state: EditState(windowBounds: windowBounds),
-                                                                   style: style, appearance: appearance))
+                        let rendered = try ImageRenderer.render(image: image, state: EditState(windowBounds: windowBounds),
+                                                                style: style, appearance: appearance)
+                        let png = try ImageExporter.png(rendered)
+                        // Keep the full PNG available for saving even if compression fails.
+                        let result = Result { try ClipboardImage.make(rendered, quality: quality, originalPNG: png) }
+                        return (png, result)
                     }
                 }.value
-            }
-            catch { outputError = error }
-        }
-        if copy, clipboardRevision == clipboardVersion, let output {
-            do {
-                try ImageExporter.copy(png: output)
-                copied = true
+                if save { saveData = png }
+                if copy, clipboardRevision == clipboardVersion, NSPasteboard.general.changeCount == boardVersion {
+                    let output = try result.get()
+                    try ImageExporter.copy(output)
+                    copyMessage = quality == nil ? L("已复制") : output.message(includeDimensions: false)
+                }
             } catch { outputError = error }
         }
-        if save, let output {
+        if let saveData {
             do {
-                // Copy and save share one render and PNG encoding, including long captures.
                 let url = try await Task.detached(priority: .userInitiated) {
-                    try ImageExporter.saveAutomatically(png: output, in: folder)
+                    try ImageExporter.saveAutomatically(png: saveData, in: folder)
                 }.value
                 preferences.lastSavedURL = url
                 savedFile = url
-                saved = true
                 session.notify(L("已自动保存 %@", url.lastPathComponent))
             } catch { outputError = error }
         }
@@ -242,7 +247,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             session.load(image, windowBounds: windowBounds)
             session.style = style
             session.captureID = entry.id
-            if copied { session.markCopied() }
+            if copyMessage != nil { session.markCopied() }
             if let savedFile { session.markSaved(to: savedFile) }
             clearCaptureContext()
             showEditor()
@@ -265,8 +270,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             }
             clearCaptureContext()
         }
-        if copied || saved || !replacesDocument {
-            captureFeedback.show(copied: copied) { [weak self] in
+        if copyMessage != nil || savedFile != nil || !replacesDocument {
+            captureFeedback.show(message: copyMessage ?? L("已保存")) { [weak self] in
                 self?.editCapture(entry)
             }
         }
@@ -649,7 +654,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
     }
 
-    func copyCapture(_ entry: CaptureHistory.Entry) {
+    func copyCapture(_ entry: CaptureHistory.Entry, compressed: Bool = false) {
+        let quality = compressed ? preferences.copyQuality : nil
         cancelTextCopy()
         clipboardRevision &+= 1
         let version = clipboardRevision
@@ -660,11 +666,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             do {
                 let image = try await self.history.image(for: entry)
                 try Task.checkCancellation()
-                let data = try await Task.detached(priority: .userInitiated) { try ImageExporter.png(image) }.value
+                let output = try await Task.detached(priority: .userInitiated) {
+                    try ClipboardImage.make(image, quality: quality)
+                }.value
                 try Task.checkCancellation()
                 guard self.clipboardRevision == version, NSPasteboard.general.changeCount == boardVersion else { return }
-                try ImageExporter.copy(png: data)
-                self.session.notify(L("已复制"))
+                try ImageExporter.copy(output)
+                self.session.notify(compressed ? output.message() : L("已复制"))
             } catch is CancellationError {
             } catch { self.showError(error) }
         }
@@ -708,14 +716,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func pasteImage() {
         let board = NSPasteboard.general
         if let url = (board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL])?.first { importImage(url); return }
-        if let data = board.data(forType: .png) ?? board.data(forType: .tiff) {
+        if let data = board.data(forType: .png) ?? board.data(forType: ClipboardImage.jpeg) ?? board.data(forType: .tiff) {
             loadImportedImage { try ImageExporter.read(data: data) }
             return
         }
         session.notify(L("剪贴板中没有图片。"))
     }
 
-    func copyImage() {
+    func copyImage(compressed: Bool = false) {
+        let quality = compressed ? preferences.copyQuality : nil
         cancelTextCopy()
         clipboardRevision &+= 1
         let version = clipboardRevision
@@ -728,16 +737,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let revision = session.revision
         historyCopyTask = Task {
             do {
-                let data = try await Task.detached(priority: .userInitiated) {
+                let output = try await Task.detached(priority: .userInitiated) {
                     try autoreleasepool {
-                        try ImageExporter.png(ImageRenderer.render(image: image, state: state, style: style, appearance: appearance))
+                        let rendered = try ImageRenderer.render(image: image, state: state, style: style, appearance: appearance)
+                        return try ClipboardImage.make(rendered, quality: quality)
                     }
                 }.value
                 try Task.checkCancellation()
                 guard self.clipboardRevision == version, NSPasteboard.general.changeCount == boardVersion else { return }
-                try ImageExporter.copy(png: data)
+                try ImageExporter.copy(output)
                 if self.session.revision == revision, self.preferences.renderAppearance == appearance { self.session.markCopied() }
-                self.session.notify(L("已复制成图，可继续编辑。"))
+                self.session.notify(compressed ? output.message() : L("已复制成图，可继续编辑。"))
             } catch is CancellationError {
             } catch { if !Task.isCancelled { self.showError(error) } }
         }
@@ -891,6 +901,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         file.addItem(saveAs)
         file.addItem(item("在访达中显示", action: #selector(revealAction)))
         file.addItem(item("复制成图", action: #selector(copyAction), key: "\r"))
+        let compressed = item("压缩复制", action: #selector(compressedCopyAction), key: "\r")
+        compressed.keyEquivalentModifierMask = [.command, .option]
+        file.addItem(compressed)
         let copyText = item("复制文字", action: #selector(copyTextAction), key: "c")
         copyText.keyEquivalentModifierMask = [.command, .shift]
         file.addItem(copyText)
@@ -984,6 +997,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let result = NSMenuItem(title: L(title), action: action, keyEquivalent: key); result.target = self; return result
     }
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(compressedCopyAction) || menuItem.action == #selector(copyAction) {
+            return session.image != nil && !session.historyShown && editorWindow?.isKeyWindow == true
+        }
         if menuItem.action == #selector(copyTextAction) {
             return session.image != nil && !session.historyShown && !session.isCopyingText
                 && editorWindow?.isKeyWindow == true
@@ -1003,6 +1019,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     @objc private func saveAsAction() { saveImageAs() }
     @objc private func revealAction() { revealSavedImage() }
     @objc private func copyAction() { copyImage() }
+    @objc private func compressedCopyAction() { copyImage(compressed: true) }
     @objc private func copyTextAction() { copyText() }
     @objc private func closeAction() { NSApp.keyWindow?.performClose(nil) }
     @objc private func quitAction() { NSApp.terminate(nil) }

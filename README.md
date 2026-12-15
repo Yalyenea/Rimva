@@ -28,7 +28,7 @@ Requires macOS 14 or later. Supports Apple silicon and Intel Macs.
 - Canvas zooming, scrolling, and panning for editing long screenshots.
 - On-device text recognition, copying text from captures and images, and Live Text selection.
 - English and Simplified Chinese, system language and appearance, and Rosé Pine and Standard themes.
-- Configurable global shortcuts, automatic copying and saving, and PNG export.
+- Configurable global shortcuts, original or compressed clipboard images, automatic copying and saving, and PNG export.
 - Quiet launch at login and an optional menu bar icon.
 
 The editor's background button opens a floating panel. It shares styles with Settings, so changes stay in sync. The eye button beside it hides or restores the background for the current image. Padding sets the image margins directly.
@@ -92,7 +92,11 @@ Hover over a tool to see its name and shortcut. Typing in a text field does not 
 
 Hold Shift while dragging with the Ellipse tool to draw a circle.
 
-Copying keeps the editor open. After editing, press `⌘↵` to copy the updated image. Use `⌘S` to save or `⇧⌘S` to save as. Closing or replacing an unsaved image prompts you to save.
+Copying keeps the editor open. Press `⌘↵` to copy the full-size image or `⌥⌘↵` to copy a compressed version. Use `⌘S` to save or `⇧⌘S` to save as. Closing or replacing an unsaved image prompts you to save.
+
+To compress a single capture, press `⌥⌘↵` when confirming it, even if Auto copy is off. You can also hold Option while clicking Capture, selecting a window, or clicking Done after scrolling. In the editor and capture history, Option-click the copy button or right-click it and choose Copy Compressed.
+
+For automatic compression, enable **Settings → Capture → Auto copy**, then choose **Compressed** under **Copy as**. Choose High, Balanced (default), or Small. Rimva uses the width to scale tall screenshots, keeps transparency in PNG, and uses JPEG only when it saves at least 15% over PNG. If compression would not reduce the size, Rimva copies the original PNG. The confirmation shows the clipboard size. Saved PNGs and capture history keep their original resolution.
 
 Choose Copy text at the top right, or press `⇧⌘C`, to recognize the current image with its crop, annotations, and redactions applied. Recognition runs on the Mac, detects languages automatically, and preserves recognized line breaks, including in long screenshots. An empty result leaves the clipboard unchanged.
 
