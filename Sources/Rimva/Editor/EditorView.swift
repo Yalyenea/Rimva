@@ -235,13 +235,14 @@ private struct IconHelpBubble: View {
 struct CopyImageButton: View {
     let optionHeld: Bool
     var primary = false
+    var shortcut: String?
     var copy: (Bool) -> Void
 
     var body: some View {
         let title = primary ? L("复制成图") : L("复制截图")
         IconButton(title: optionHeld ? L("压缩复制") : title,
                    symbol: optionHeld ? "arrow.down.right.and.arrow.up.left" : "square.on.square",
-                   shortcut: primary ? (optionHeld ? "⌥⌘↵" : "⌘↵") : nil, primary: primary) {
+                   shortcut: shortcut, primary: primary) {
             copy(NSEvent.modifierFlags.contains(.option))
         }
         .contextMenu {
@@ -256,10 +257,12 @@ struct EditorView: View {
     @ObservedObject private var history: CaptureHistory
     @ObservedObject private var preferences = Preferences.shared
     let controller: AppController
+    @ObservedObject private var hotKey: HotKey
     init(session: EditorSession, controller: AppController) {
         self.session = session
         self.controller = controller
         history = controller.history
+        hotKey = controller.hotKey
     }
     var body: some View {
         VStack(spacing: 0) {
@@ -366,9 +369,11 @@ struct EditorView: View {
                     Button(L("另存为…"), action: controller.saveImageAs)
                     Button(L("在访达中显示"), action: controller.revealSavedImage).disabled(session.savedURL == nil)
                 }
-            IconButton(title: L("复制文字"), symbol: "text.viewfinder", shortcut: "⇧⌘C", busy: session.isCopyingText,
+            IconButton(title: L("复制文字"), symbol: "text.viewfinder", shortcut: hotKey.combination(for: .copyText)?.label, busy: session.isCopyingText,
                        action: controller.copyText).disabled(session.image == nil || session.historyShown)
-            CopyImageButton(optionHeld: session.optionHeld, primary: true, copy: controller.copyImage)
+            CopyImageButton(optionHeld: session.optionHeld, primary: true,
+                            shortcut: hotKey.combination(for: session.optionHeld ? .copyCompressed : .copyImage)?.label,
+                            copy: controller.copyImage)
                 .disabled(session.image == nil || session.historyShown)
         }.padding(.horizontal, EditorToolbarMetrics.horizontalInset).frame(height: EditorToolbarMetrics.height).background(Color.rimvaSurface)
     }

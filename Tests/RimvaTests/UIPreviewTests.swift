@@ -77,6 +77,7 @@ final class UIPreviewTests: XCTestCase {
                     let view = CaptureSelectionView(image: try XCTUnwrap(SampleImage.make()), size: bounds.size, windowRects: [bounds])
                     let content = view.makeContentView()
                     view.toolbarSafeBounds = NSRect(x: 0, y: 60, width: 900, height: 502)
+                    view.optionHeld = false
                     view.isWindowMode = true
                     view.updateWindowSelection(at: NSPoint(x: 450, y: 300))
                     content.layoutSubtreeIfNeeded()
@@ -87,6 +88,9 @@ final class UIPreviewTests: XCTestCase {
                     view.needsLayout = true
                     content.layoutSubtreeIfNeeded()
                     try saveView(toolbar, to: output.appendingPathComponent("capture-region-\(theme.rawValue)-\(code)-\(appearance.rawValue).png"))
+                    view.optionHeld = true
+                    content.layoutSubtreeIfNeeded()
+                    try saveView(toolbar, to: output.appendingPathComponent("capture-option-\(theme.rawValue)-\(code)-\(appearance.rawValue).png"))
                 }
             }
         }
@@ -172,7 +176,7 @@ final class UIPreviewTests: XCTestCase {
                     preferences.appearance = appearance
                     let suffix = "\(theme.rawValue)-\(code)-\(appearance.rawValue)"
                     for (name, size, view) in [
-                        ("settings", CGSize(width: 940, height: 760), AnyView(SettingsView(preferences: preferences, hotKey: hotKey))),
+                        ("settings", CGSize(width: 940, height: 1050), AnyView(SettingsView(preferences: preferences, hotKey: hotKey))),
                         ("editor", CGSize(width: 1008, height: 650), AnyView(EditorView(session: controller.session, controller: controller))),
                         ("background", CGSize(width: 344, height: 560), AnyView(BackgroundPopover(session: controller.session))),
                         ("empty", CGSize(width: 1008, height: 650), AnyView(EditorView(session: emptyController.session, controller: emptyController)))

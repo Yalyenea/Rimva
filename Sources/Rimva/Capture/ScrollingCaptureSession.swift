@@ -17,6 +17,7 @@ final class ScrollingCaptureSession {
     private let screen: NSScreen
     private let region: NSRect
     private let includesCursor: Bool
+    private let copyKeys: [ShortcutAction: KeyCombination]
     private let progress = ScrollCaptureProgress()
     private let keys = CaptureKeySession(signature: 0x52534345)
     private var buffer: ScrollCaptureBuffer?
@@ -32,10 +33,11 @@ final class ScrollingCaptureSession {
     private var toolbar: NSPanel?
     private var running = false
 
-    init(screen: NSScreen, region: NSRect, includesCursor: Bool) {
+    init(screen: NSScreen, region: NSRect, includesCursor: Bool, copyKeys: [ShortcutAction: KeyCombination]) {
         self.screen = screen
         self.region = region
         self.includesCursor = includesCursor
+        self.copyKeys = copyKeys
     }
 
     func start() {
@@ -44,8 +46,9 @@ final class ScrollingCaptureSession {
         captureTask = Task { [weak self] in
             guard let self else { return }
             do {
-                try self.keys.start([53], commandOptionKeys: [36, 76]) { [weak self] _, compressed in
-                    if compressed { self?.finish(.compressed) } else { self?.onCancel?() }
+                try self.keys.start([53], copyKeys: self.copyKeys) { [weak self] _, command in
+                    if let command { self?.finish(CaptureAction(shortcut: command)) }
+                    else { self?.onCancel?() }
                 }
                 // Allow AppKit to remove the frozen selection before the first live frame.
                 try await Task.sleep(for: .milliseconds(120))
@@ -269,7 +272,7 @@ final class ScrollingCaptureSession {
         panel.collectionBehavior = [.fullScreenAuxiliary, .transient, .ignoresCycle]
         panel.appearance = Preferences.shared.appearance.native
         panel.title = L("长截屏")
-        panel.contentView = NSHostingView(rootView: ScrollCaptureToolbar(progress: progress,
+        panel.contentView = NSHostingView(rootView: ScrollCaptureToolbar(progress: progress, compressedShortcut: copyKeys[.copyCompressed]?.label,
             finish: { [weak self] in self?.finish(NSEvent.modifierFlags.contains(.option) ? .compressed : .capture) },
             edit: { [weak self] in self?.finish(.edit) },
             cancel: { [weak self] in self?.onCancel?() }, reselect: { [weak self] in self?.onReselect?() })
@@ -433,6 +436,7 @@ private final class ScrollCaptureProgress: ObservableObject {
 
 private struct ScrollCaptureToolbar: View {
     @ObservedObject var progress: ScrollCaptureProgress
+    let compressedShortcut: String?
     var finish: () -> Void
     var edit: () -> Void
     var cancel: () -> Void
@@ -484,7 +488,7 @@ private struct ScrollCaptureToolbar: View {
                         .frame(maxWidth: .infinity)
                 }
                     .buttonStyle(ThemedActionStyle(prominent: true)).disabled(progress.busy || progress.frames == 0)
-                    .help(L("压缩复制") + " (⌥⌘↵)")
+                    .help(L("按住 ⌥ 压缩复制") + (compressedShortcut.map { " (\($0))" } ?? ""))
             }
         }
         .padding(12)

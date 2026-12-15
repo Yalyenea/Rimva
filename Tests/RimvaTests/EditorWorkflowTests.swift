@@ -363,6 +363,11 @@ final class EditorWorkflowTests: XCTestCase {
         XCTAssertEqual(copy.width, 1280)
         XCTAssertEqual(copy.height, 720)
 
+        controller.finishCapture(source, action: .original)
+        await controller.waitForPendingWork()
+        XCTAssertEqual(try ImageExporter.read(data: XCTUnwrap(board.data(forType: .png))).width, 2560)
+        XCTAssertTrue(prefs.compressAutomaticCopy)
+
         prefs.automaticCopy = false
         prefs.automaticSave = false
         prefs.compressAutomaticCopy = false
@@ -962,6 +967,94 @@ final class EditorWorkflowTests: XCTestCase {
             XCTAssertGreaterThan(rect.height, 0)
             XCTAssertTrue(bounds.contains(rect))
         }
+    }
+
+    @MainActor func testCopyShortcutsRejectConflictsAndPersistClearingAndRestoring() throws {
+        let suite = "Rimva.Shortcuts.\(UUID().uuidString)"
+        let storage = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { storage.removePersistentDomain(forName: suite) }
+        let keys = HotKey(registersShortcuts: false, storage: storage)
+        let initial = try XCTUnwrap(keys.combination(for: .copyCompressed))
+        XCTAssertEqual(initial.label, "⌥⌘↵")
+        for conflict in [try XCTUnwrap(keys.combination(for: .launcher)),
+                         try XCTUnwrap(keys.combination(for: .copyText)),
+                         KeyCombination(keyCode: 76, modifiers: UInt32(cmdKey), label: "⌘↵"),
+                         KeyCombination(keyCode: 1, modifiers: UInt32(cmdKey), label: "⌘S")] {
+            keys.set(conflict, for: .copyCompressed)
+            XCTAssertNotNil(keys.error)
+            XCTAssertEqual(keys.combination(for: .copyCompressed), initial)
+        }
+        let custom = KeyCombination(keyCode: 8, modifiers: UInt32(cmdKey | optionKey), label: "⌥⌘C")
+        keys.set(custom, for: .copyCompressed)
+        XCTAssertNil(keys.error)
+        XCTAssertEqual(custom.menuKey, "c")
+        XCTAssertEqual(custom.menuModifiers, [.option, .command])
+        func reloaded() -> KeyCombination? {
+            HotKey(registersShortcuts: false, storage: storage).combination(for: .copyCompressed)
+        }
+        XCTAssertEqual(reloaded(), custom)
+        keys.set(nil, for: .copyCompressed)
+        XCTAssertNil(reloaded())
+        keys.set(ShortcutAction.copyCompressed.defaultKey, for: .copyCompressed)
+        XCTAssertEqual(reloaded(), initial)
+    }
+
+    @MainActor func testCaptureCopyControlsUseCurrentBindingsAndKeepLayout() throws {
+        let view = CaptureSelectionView(image: try image(), size: CGSize(width: 900, height: 600), windowRects: [])
+        view.isFullScreenMode = true
+        view.optionHeld = false
+        view.layoutSubtreeIfNeeded()
+        let toolbar = try XCTUnwrap(view.subviews.first)
+        let buttons = toolbar.subviews.compactMap { $0 as? NSButton }
+        XCTAssertEqual(buttons.filter { !$0.isHidden }.count, 4)
+        XCTAssertFalse(buttons.contains { $0.title == L("压缩复制") })
+        let confirm = try XCTUnwrap(buttons.first { $0.title == L("截图") })
+        let frame = toolbar.frame
+        let frames = buttons.map(\.frame)
+        var actions: [CaptureAction] = []
+        var copiedText = false
+        view.onConfirm = { actions.append($0) }
+        view.onCopyText = { copiedText = true }
+        view.optionHeld = true
+        view.needsLayout = true
+        view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(confirm.title, L("压缩截图"))
+        XCTAssertEqual(confirm.accessibilityLabel(), L("压缩复制"))
+        XCTAssertEqual(toolbar.frame, frame)
+        XCTAssertEqual(buttons.map(\.frame), frames)
+        view.optionHeld = false
+        view.needsLayout = true
+        view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(confirm.title, L("截图"))
+        XCTAssertEqual(toolbar.frame, frame)
+        XCTAssertEqual(buttons.map(\.frame), frames)
+        XCTAssertEqual(confirm.frame.maxX, toolbar.bounds.maxX - 6)
+        func key(_ code: UInt16, _ flags: NSEvent.ModifierFlags) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                                          windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+                                          isARepeat: false, keyCode: code))
+        }
+        XCTAssertTrue(view.handleCopyShortcut(try key(36, .command)))
+        XCTAssertEqual(actions.last, .original)
+        view.copyKeys[.copyCompressed] = KeyCombination(keyCode: 8, modifiers: UInt32(cmdKey | optionKey), label: "⌥⌘C")
+        view.copyKeys[.copyText] = KeyCombination(keyCode: 17, modifiers: UInt32(cmdKey | shiftKey), label: "⇧⌘T")
+        XCTAssertTrue(confirm.toolTip?.contains("⌥⌘C") == true)
+        XCTAssertFalse(view.handleCopyShortcut(try key(36, [.option, .command])))
+        XCTAssertFalse(view.handleCopyShortcut(try key(8, [.shift, .command])))
+        XCTAssertTrue(view.handleCopyShortcut(try key(8, [.option, .command])))
+        XCTAssertEqual(actions.last, .compressed)
+        XCTAssertTrue(view.handleCopyShortcut(try key(17, [.shift, .command])))
+        XCTAssertTrue(copiedText)
+        view.setTextRecognitionState(isRecognizing: true)
+        XCTAssertFalse(confirm.isEnabled)
+        view.setTextRecognitionState(isRecognizing: false)
+        view.copyKeys[.copyCompressed] = nil
+        XCTAssertFalse(view.handleCopyShortcut(try key(8, [.option, .command])))
+        view.optionHeld = true
+        XCTAssertEqual(confirm.toolTip, L("压缩复制"))
+        view.isRecordingMode = true
+        XCTAssertEqual(confirm.title, L("开始录制"))
+        XCTAssertFalse(view.handleCopyShortcut(try key(36, .command)))
     }
 
     @MainActor func testWindowSelectionCapturesClickedTargetImmediately() throws {

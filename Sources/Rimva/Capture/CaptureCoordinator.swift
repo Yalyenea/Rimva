@@ -8,7 +8,15 @@ enum CaptureMode {
 }
 
 enum CaptureAction {
-    case capture, edit, compressed
+    case capture, edit, original, compressed
+
+    init(shortcut: ShortcutAction?) {
+        switch shortcut {
+        case .copyImage: self = .original
+        case .copyCompressed: self = .compressed
+        default: self = .capture
+        }
+    }
 }
 
 @MainActor
@@ -35,6 +43,7 @@ final class CaptureCoordinator {
     private var scrollingSession: ScrollingCaptureSession?
     private var recordingSession: ScreenRecordingSession?
     private var includesCursor = false
+    private var copyKeys: [ShortcutAction: KeyCombination] = [:]
 
     static var permissionGranted: Bool { CGPreflightScreenCaptureAccess() }
     static func requestPermission() -> Bool { CGRequestScreenCaptureAccess() }
@@ -43,7 +52,7 @@ final class CaptureCoordinator {
         NSWorkspace.shared.open(url)
     }
 
-    func start(_ mode: CaptureMode, includesCursor: Bool) {
+    func start(_ mode: CaptureMode, includesCursor: Bool, copyKeys: [ShortcutAction: KeyCombination]) {
         guard !isCapturing else { return }
         guard Self.permissionGranted || Self.requestPermission() else {
             onError?(CaptureFailure.permission)
@@ -52,6 +61,7 @@ final class CaptureCoordinator {
         isCapturing = true
         self.mode = mode
         self.includesCursor = includesCursor
+        self.copyKeys = copyKeys
         let id = UUID()
         sessionID = id
         let pointer = NSEvent.mouseLocation
@@ -167,6 +177,7 @@ final class CaptureCoordinator {
                                    height: screen.frame.height - insets.top - insets.bottom)
             view.toolbarSafeBounds = screen.visibleFrame.intersection(safeFrame)
                 .offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
+            view.copyKeys = copyKeys
             view.isWindowMode = mode == .window
             view.isScrollingMode = mode == .scrolling
             view.isRecordingMode = mode == .recording
@@ -248,7 +259,7 @@ final class CaptureCoordinator {
         if mode == .window || mode == .scrolling {
             // Hover selection accepts Return without making Rimva's windows key.
             let keys: [UInt32] = mode == .window ? [53, 36, 76, 49] : [53, 36, 76]
-            try windowKeys.start(keys, commandOptionKeys: mode == .window ? [36, 76] : []) { [weak self] key, compressed in
+            try windowKeys.start(keys, copyKeys: mode == .window ? copyKeys : [:]) { [weak self] key, command in
                 guard let self else { return }
                 switch key {
                 case 53: self.cancel()
@@ -258,24 +269,24 @@ final class CaptureCoordinator {
                         view.window?.makeFirstResponder(view)
                         return
                     }
-                    if self.activeView?.canConfirm == true { self.activeView?.onConfirm?(compressed ? .compressed : .capture) }
+                    if self.activeView?.canConfirm == true { self.activeView?.onConfirm?(CaptureAction(shortcut: command)) }
                     else { NSSound.beep() }
                 }
             }
         } else {
-            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
                 guard let self else { return event }
-                if self.mode != .recording,
-                   event.modifierFlags.intersection([.command, .shift, .option, .control]) == [.command, .shift],
-                   event.charactersIgnoringModifiers?.lowercased() == "c" {
-                    if self.activeView?.canConfirm == true { self.activeView?.onCopyText?() }
-                    return nil
+                if event.type == .flagsChanged {
+                    for view in self.views { view.optionHeld = event.modifierFlags.contains(.option) }
+                    return event
                 }
+                if self.activeView?.handleCopyShortcut(event) == true { return nil }
                 // Text fields keep their editing keys; the capture panel owns Escape.
                 if event.window?.firstResponder is NSTextView { return event }
+                guard event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else { return event }
                 switch event.keyCode {
                 case 36, 76:
-                    if self.activeView?.canConfirm == true { self.activeView?.onConfirm?(event.modifierFlags.contains(.option) ? .compressed : .capture) }
+                    if self.activeView?.canConfirm == true { self.activeView?.onConfirm?(.capture) }
                     else { NSSound.beep() }
                     return nil
                 case 49:
@@ -318,7 +329,7 @@ final class CaptureCoordinator {
         let next: CaptureMode = mode == .window ? .region : .window
         let cursor = includesCursor
         cleanUp()
-        start(next, includesCursor: cursor)
+        start(next, includesCursor: cursor, copyKeys: copyKeys)
     }
 
     private func captureWindow(_ window: SCWindow, action: CaptureAction) {
@@ -356,7 +367,7 @@ final class CaptureCoordinator {
         closeSelection()
         // Closing the nonactivating selector restores the content's focus without
         // activating its application (which can switch to another Space).
-        let session = ScrollingCaptureSession(screen: screen, region: region, includesCursor: includesCursor)
+        let session = ScrollingCaptureSession(screen: screen, region: region, includesCursor: includesCursor, copyKeys: copyKeys)
         let sourceFrame = region.offsetBy(dx: screen.frame.minX, dy: screen.frame.minY)
         session.onComplete = { [weak self] image, action in
             self?.finish(image, action: action, sourceFrame: sourceFrame)
@@ -366,7 +377,7 @@ final class CaptureCoordinator {
             guard let self else { return }
             let cursor = self.includesCursor
             self.cleanUp()
-            self.start(.scrolling, includesCursor: cursor)
+            self.start(.scrolling, includesCursor: cursor, copyKeys: self.copyKeys)
         }
         session.onError = { [weak self] error in
             guard let self else { return }

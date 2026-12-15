@@ -61,6 +61,12 @@ struct SettingsView: View {
     private var preferencesColumn: some View {
         VStack(alignment: .leading, spacing: 20) {
             section(L("通用")) { general }
+            section(L("全局快捷键")) {
+                VStack(spacing: 0) { ForEach(ShortcutAction.globalActions) { shortcutRow($0) } }
+            }
+            section(L("操作快捷键")) {
+                VStack(spacing: 0) { ForEach(ShortcutAction.copyActions) { shortcutRow($0) } }
+            }
             section(L("截图")) { capture }
             section(L("保存")) { save }
             if let message = preferences.statusMessage { errorText(message) }
@@ -104,15 +110,36 @@ struct SettingsView: View {
         }
     }
 
-    private var capture: some View {
-        VStack(spacing: 0) {
-            ForEach(ShortcutAction.allCases) { action in
-                settingsRow(action.title) {
-                    ShortcutRecorder(hotKey: hotKey, action: action, tint: palette.text)
-                        .frame(width: 104, height: 26)
+    private func setShortcut(_ key: KeyCombination?, for action: ShortcutAction) {
+        NSApp.keyWindow?.makeFirstResponder(nil)
+        hotKey.set(key, for: action)
+    }
+
+    @ViewBuilder private func shortcutRow(_ action: ShortcutAction) -> some View {
+        settingsRow(action.title) {
+            HStack(spacing: 4) {
+                ShortcutRecorder(hotKey: hotKey, action: action, tint: palette.text)
+                    .frame(width: 104, height: 26)
+                if let defaultKey = action.defaultKey {
+                    let current = hotKey.combination(for: action)
+                    Button { setShortcut(nil, for: action) } label: {
+                        Image(systemName: "xmark.circle").frame(width: 20, height: 26)
+                    }
+                    .buttonStyle(.plain).disabled(current == nil)
+                    .accessibilityLabel(L("清除快捷键")).help(L("清除快捷键"))
+                    Button { setShortcut(defaultKey, for: action) } label: {
+                        Image(systemName: "arrow.counterclockwise").frame(width: 20, height: 26)
+                    }
+                    .buttonStyle(.plain).disabled(current == defaultKey)
+                    .accessibilityLabel(L("恢复默认快捷键")).help(L("恢复默认快捷键"))
                 }
             }
-            if let error = hotKey.error { errorText(error).padding(.vertical, 8) }
+        }
+        if let error = hotKey.error, hotKey.errorAction == action { errorText(error).padding(.vertical, 6) }
+    }
+
+    private var capture: some View {
+        VStack(spacing: 0) {
             settingsRow(L("鼠标指针")) {
                 Toggle(L("鼠标指针"), isOn: $preferences.includesCursor)
                     .labelsHidden().toggleStyle(ThemedToggleStyle())
@@ -127,12 +154,10 @@ struct SettingsView: View {
                         Text($0 ? L("压缩") : L("原图"))
                     }.frame(width: optionWidth).accessibilityLabel(L("复制方式"))
                 }
-                if preferences.compressAutomaticCopy {
-                    settingsRow(L("压缩程度")) {
-                        ThemedSegments(selection: $preferences.copyQuality, values: CopyQuality.allCases) { Text($0.title) }
-                            .frame(width: optionWidth).accessibilityLabel(L("压缩程度"))
-                    }
-                }
+            }
+            settingsRow(L("压缩质量")) {
+                ThemedSegments(selection: $preferences.copyQuality, values: CopyQuality.allCases) { Text($0.title) }
+                    .frame(width: optionWidth).accessibilityLabel(L("压缩质量"))
             }
             settingsRow(L("截图后打开编辑器")) {
                 Toggle(L("截图后打开编辑器"), isOn: $preferences.opensEditorAfterCapture)

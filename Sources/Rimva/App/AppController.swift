@@ -13,6 +13,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     let hotKey: HotKey
     let history: CaptureHistory
     private let capture = CaptureCoordinator()
+    private var copyMenuItems: [ShortcutAction: NSMenuItem] = [:]
     private let captureLauncher = CaptureLauncher()
     private let captureFeedback = CaptureFeedback()
     private let captureTransition = CaptureTransition()
@@ -90,6 +91,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
         shortcutSubscription = hotKey.$combinations.dropFirst().sink { [weak self] combinations in
             self?.updateStatusMenuShortcuts(combinations)
+            self?.updateCopyMenuShortcuts(combinations)
         }
         capture.onCapture = { [weak self] image, action, bounds, sourceFrame in
             self?.finishCapture(image, action: action, windowBounds: bounds, sourceFrame: sourceFrame)
@@ -145,6 +147,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             case .fullScreen: mode = .fullScreen
             case .scrolling: mode = .scrolling
             case .recording: mode = .recording
+            case .copyImage, .copyCompressed, .copyText: return
             }
             self.startCapture(mode)
         }
@@ -168,8 +171,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let revision = expectedRevision ?? captureRevision ?? session.revision
         let style = preferences.defaultStyle
         let appearance = preferences.renderAppearance
-        let copy = action == .compressed || preferences.automaticCopy
-        let compress = action == .compressed || (copy && preferences.compressAutomaticCopy)
+        let copy = action == .original || action == .compressed || preferences.automaticCopy
+        let compress = action == .compressed || (copy && action != .original && preferences.compressAutomaticCopy)
         let quality = compress ? preferences.copyQuality : nil
         let boardVersion = NSPasteboard.general.changeCount
         clipboardRevision &+= 1
@@ -543,7 +546,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             captureKeyWindow = NSApp.keyWindow
             // The capture filter excludes our windows. Hiding them here can dismiss a system
             // popover before its pixels are captured, so leave window ordering to the overlay.
-            capture.start(mode, includesCursor: preferences.includesCursor)
+            capture.start(mode, includesCursor: preferences.includesCursor, copyKeys: hotKey.copyKeys)
         }
     }
 
@@ -900,13 +903,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         saveAs.keyEquivalentModifierMask = [.command, .shift]
         file.addItem(saveAs)
         file.addItem(item("在访达中显示", action: #selector(revealAction)))
-        file.addItem(item("复制成图", action: #selector(copyAction), key: "\r"))
-        let compressed = item("压缩复制", action: #selector(compressedCopyAction), key: "\r")
-        compressed.keyEquivalentModifierMask = [.command, .option]
-        file.addItem(compressed)
-        let copyText = item("复制文字", action: #selector(copyTextAction), key: "c")
-        copyText.keyEquivalentModifierMask = [.command, .shift]
-        file.addItem(copyText)
+        copyMenuItems = [
+            .copyImage: item("复制成图", action: #selector(copyAction)),
+            .copyCompressed: item("压缩复制", action: #selector(compressedCopyAction)),
+            .copyText: item("复制文字", action: #selector(copyTextAction))
+        ]
+        for action in ShortcutAction.copyActions {
+            if let menuItem = copyMenuItems[action] { file.addItem(menuItem) }
+        }
+        updateCopyMenuShortcuts(hotKey.combinations)
         file.addItem(item("关闭窗口", action: #selector(closeAction), key: "w"))
         let fileRoot = NSMenuItem(title: L("文件"), action: nil, keyEquivalent: ""); fileRoot.submenu = file; main.addItem(fileRoot)
         let edit = NSMenu(title: L("编辑"))
@@ -945,7 +950,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     private func addCaptureMenuItems(to menu: NSMenu) {
-        for shortcut in ShortcutAction.allCases {
+        for shortcut in ShortcutAction.globalActions {
             let action: Selector
             switch shortcut {
             case .launcher: action = #selector(captureAction)
@@ -954,6 +959,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             case .fullScreen: action = #selector(fullScreenAction)
             case .scrolling: action = #selector(scrollingAction)
             case .recording: action = #selector(recordingAction)
+            case .copyImage, .copyCompressed, .copyText: continue
             }
             let entry = NSMenuItem(title: shortcut.title, action: action, keyEquivalent: "")
             entry.target = self
@@ -962,9 +968,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
     }
 
+    private func updateCopyMenuShortcuts(_ combinations: [ShortcutAction: KeyCombination]) {
+        for (action, menuItem) in copyMenuItems {
+            let binding = combinations[action]
+            menuItem.keyEquivalent = binding?.menuKey ?? ""
+            menuItem.keyEquivalentModifierMask = binding?.menuModifiers ?? []
+        }
+    }
+
     private func updateStatusMenuShortcuts(_ combinations: [ShortcutAction: KeyCombination]) {
         guard let menu = statusItem?.menu else { return }
-        for shortcut in ShortcutAction.allCases {
+        for shortcut in ShortcutAction.globalActions {
             // The badge renders in the native menu without creating a second keyboard action.
             menu.item(withTag: Int(shortcut.id))?.badge = combinations[shortcut].map {
                 NSMenuItemBadge(string: $0.label)

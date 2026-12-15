@@ -6,6 +6,11 @@ import RimvaCore
 final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     private static let textPadding: CGFloat = 8
 
+    var copyKeys = ShortcutAction.defaultCopyKeys { didSet { refreshLabels() } }
+    var optionHeld = NSEvent.modifierFlags.contains(.option) {
+        didSet { if optionHeld != oldValue { updateConfirmButton() } }
+    }
+
     var onActivate: (() -> Void)?
     var onConfirm: ((CaptureAction) -> Void)?
     var onCopyText: (() -> Void)?
@@ -144,12 +149,10 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         editorButton.setAccessibilityLabel(L("在编辑器中打开"))
         editorButton.isHidden = isScrollingMode || isRecordingMode
         copyTextButton.title = L("复制文字")
-        copyTextButton.toolTip = isRecognizingText ? L("正在识别文字…") : L("复制文字") + " (⇧⌘C)"
+        copyTextButton.toolTip = isRecognizingText ? L("正在识别文字…") : shortcutHelp(.copyText)
         copyTextButton.setAccessibilityLabel(L("复制文字"))
         copyTextButton.isHidden = isScrollingMode || isWindowMode || isRecordingMode
-        (confirmButton.cell as? CaptureActionCell)?.symbol = isRecordingMode ? "record.circle" : "viewfinder"
-        confirmButton.title = isRecordingMode ? L("开始录制") : isScrollingMode ? L("开始") : L("截图")
-        confirmButton.toolTip = isScrollingMode || isRecordingMode ? L("按回车开始") : L("按回车截图，按 ⌥⌘↵ 压缩复制")
+        updateConfirmButton()
         ratioButtons.first?.title = L("自由")
         widthField.setAccessibilityLabel(L("宽度（像素）"))
         heightField.setAccessibilityLabel(L("高度（像素）"))
@@ -169,6 +172,30 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         needsLayout = true; needsDisplay = true
         toolbar.needsDisplay = true
     }
+    private func shortcutHelp(_ action: ShortcutAction) -> String {
+        action.title + (copyKeys[action].map { " (\($0.label))" } ?? "")
+    }
+
+    private func updateConfirmButton() {
+        let compress = optionHeld && !isScrollingMode && !isRecordingMode
+        let cell = confirmButton.cell as? CaptureActionCell
+        cell?.symbol = isRecordingMode ? "record.circle" : compress ? "compress" : "viewfinder"
+        cell?.selected = compress
+        confirmButton.title = isRecordingMode ? L("开始录制") : isScrollingMode ? L("开始") : compress ? L("压缩截图") : L("截图")
+        confirmButton.setAccessibilityLabel(compress ? L("压缩复制") : confirmButton.title)
+        if isScrollingMode || isRecordingMode {
+            confirmButton.toolTip = L("按回车开始")
+        } else if compress {
+            confirmButton.toolTip = shortcutHelp(.copyCompressed)
+        } else {
+            let shortcut = copyKeys[.copyCompressed].map { " (\($0.label))" } ?? ""
+            var help = [L("按回车截图"), L("按住 ⌥ 压缩复制") + shortcut]
+            if copyKeys[.copyImage] != nil { help.append(shortcutHelp(.copyImage)) }
+            confirmButton.toolTip = help.joined(separator: "\n")
+        }
+        confirmButton.needsDisplay = true
+    }
+
     @objc private func refreshAppearance() {
         appearance = Preferences.shared.appearance.native
         for field in [widthField, heightField] { field.textColor = Preferences.shared.palette.text }
@@ -197,7 +224,14 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         let showPrecision = selection != nil && !isWindowMode && !isFullScreenMode && canAdjustSelection
         let buttons = isScrollingMode || isRecordingMode ? [cancelButton, confirmButton] : [copyTextButton, editorButton, cancelButton, confirmButton]
         // Text width + 14-point icon + 5-point gap + symmetric 8-point padding.
-        let actionWidths = buttons.map { ceil($0.attributedTitle.size().width + 35) }
+        let font = confirmButton.font ?? NSFont.systemFont(ofSize: 12, weight: .medium)
+        func buttonWidth(_ title: String) -> CGFloat { ceil((title as NSString).size(withAttributes: [.font: font]).width) + 35 }
+        let actionWidths = buttons.map { button -> CGFloat in
+            if button === confirmButton && !isScrollingMode && !isRecordingMode {
+                return max(buttonWidth(L("截图")), buttonWidth(L("压缩截图")))
+            }
+            return buttonWidth(button.title)
+        }
         let precisionWidth: CGFloat = showPrecision ? 162 : 0
         let width = 12 + actionWidths.reduce(0, +) + CGFloat(buttons.count - 1) * 6 + precisionWidth
         toolbar.frame = Self.toolbarFrame(selection: selection, safeBounds: toolbarSafeBounds,
@@ -555,12 +589,17 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         invalidateCursorRects()
     }
 
+    func handleCopyShortcut(_ event: NSEvent) -> Bool {
+        guard !isScrollingMode, !isRecordingMode, !isWindowMode,
+              let command = copyKeys.first(where: { $0.value.matches(event) })?.key else { return false }
+        guard canConfirm else { NSSound.beep(); return true }
+        if command == .copyText { copySelectionText() }
+        else { onConfirm?(CaptureAction(shortcut: command)) }
+        return true
+    }
+
     override func keyDown(with event: NSEvent) {
-        if event.modifierFlags.intersection([.command, .shift, .option, .control]) == [.command, .shift],
-           event.charactersIgnoringModifiers?.lowercased() == "c" {
-            copySelectionText()
-            return
-        }
+        if handleCopyShortcut(event) { return }
         guard !isRecognizingText else { return }
         guard [123, 124, 125, 126].contains(event.keyCode), !isWindowMode, !isFullScreenMode,
               let image, var selection else { super.keyDown(with: event); return }
@@ -793,6 +832,14 @@ private final class CaptureActionCell: NSButtonCell {
         let path = NSBezierPath()
         path.lineWidth = 1.25; path.lineCapStyle = .round; path.lineJoinStyle = .round
         switch symbol {
+        case "compress":
+            for (x, y, d) in [(5.5, 8.5, -1.0), (8.5, 5.5, 1.0)] {
+                path.move(to: NSPoint(x: x + d * 5, y: y - d * 5))
+                path.line(to: NSPoint(x: x, y: y))
+                path.line(to: NSPoint(x: x + d * 4, y: y))
+                path.move(to: NSPoint(x: x, y: y))
+                path.line(to: NSPoint(x: x, y: y - d * 4))
+            }
         case "xmark":
             path.move(to: NSPoint(x: 1, y: 1)); path.line(to: NSPoint(x: 13, y: 13))
             path.move(to: NSPoint(x: 1, y: 13)); path.line(to: NSPoint(x: 13, y: 1))

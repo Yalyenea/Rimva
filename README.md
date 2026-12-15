@@ -28,7 +28,7 @@ Requires macOS 14 or later. Supports Apple silicon and Intel Macs.
 - Canvas zooming, scrolling, and panning for editing long screenshots.
 - On-device text recognition, copying text from captures and images, and Live Text selection.
 - English and Simplified Chinese, system language and appearance, and Rosé Pine and Standard themes.
-- Configurable global shortcuts, original or compressed clipboard images, automatic copying and saving, and PNG export.
+- Configurable global and copy shortcuts, automatic copying and saving, and PNG export.
 - Quiet launch at login and an optional menu bar icon.
 
 The editor's background button opens a floating panel. It shares styles with Settings, so changes stay in sync. The eye button beside it hides or restores the background for the current image. Padding sets the image margins directly.
@@ -55,7 +55,7 @@ Press the capture shortcut again to cancel the selection. Switching to another a
 
 Window capture highlights the window under the pointer, including system menu bar popovers. Click or press Return to capture its native corners, transparency, and shadow. The launcher and window selector preserve the current window's focus so system popovers can stay open. Press Space to switch between region and window modes.
 
-Region and full-screen capture show a confirmation bar. Choose Capture to apply automatic output actions, or Edit to open the editor. Escape cancels; Return captures. The bar avoids the notch, menu bar, and Dock, moving inside the selection when needed.
+Region and full-screen capture show a confirmation bar. Choose Capture to apply automatic output actions, or Edit to open the editor. Press Escape to cancel or Return to capture. Hold Option to change **Capture** to **Compress** in place, then click to copy a compressed image once. The bar avoids the notch, menu bar, and Dock, moving inside the selection when needed.
 
 When a capture opens the editor directly, the captured image moves into the canvas unless Reduce Motion is enabled in macOS.
 
@@ -92,11 +92,15 @@ Hover over a tool to see its name and shortcut. Typing in a text field does not 
 
 Hold Shift while dragging with the Ellipse tool to draw a circle.
 
-Copying keeps the editor open. Press `⌘↵` to copy the full-size image or `⌥⌘↵` to copy a compressed version. Use `⌘S` to save or `⇧⌘S` to save as. Closing or replacing an unsaved image prompts you to save.
+Copying keeps the editor open. Use `⌘S` to save or `⇧⌘S` to save as. Closing or replacing an unsaved image prompts you to save.
 
-To compress a single capture, press `⌥⌘↵` when confirming it, even if Auto copy is off. You can also hold Option while clicking Capture, selecting a window, or clicking Done after scrolling. In the editor and capture history, Option-click the copy button or right-click it and choose Copy Compressed.
+When confirming a capture or working in the editor, press `⌘↵` to copy the full-size image or `⌥⌘↵` to copy a compressed version. Both work even when Auto copy is off. You can also Option-click a window or the Done button after scrolling to copy a compressed image. In the editor and capture history, Option-click the copy button or right-click it and choose Copy Compressed.
 
-For automatic compression, enable **Settings → Capture → Auto copy**, then choose **Compressed** under **Copy as**. Choose High, Balanced (default), or Small. Rimva uses the width to scale tall screenshots, keeps transparency in PNG, and uses JPEG only when it saves at least 15% over PNG. If compression would not reduce the size, Rimva copies the original PNG. The confirmation shows the clipboard size. Saved PNGs and capture history keep their original resolution.
+Under **Settings → Action shortcuts**, click the shortcut for Copy image, Copy Compressed, or Copy text and press a new combination. Use the buttons beside it to clear it or restore the default. Rimva flags conflicts and keeps the previous shortcut.
+
+For automatic compression, enable **Settings → Capture → Auto copy**, then choose **Compressed** under **Copy as**. You can set **Copy quality** to High, Balanced (default), or Small even when Auto copy is off.
+
+Rimva uses the width to scale tall screenshots, keeps transparency in PNG, and uses JPEG only when it saves at least 15% over PNG. If compression would not reduce the size, Rimva copies the original PNG. The confirmation shows the clipboard size. Saved PNGs and capture history keep their original resolution.
 
 Choose Copy text at the top right, or press `⇧⌘C`, to recognize the current image with its crop, annotations, and redactions applied. Recognition runs on the Mac, detects languages automatically, and preserves recognized line breaks, including in long screenshots. An empty result leaves the clipboard unchanged.
 

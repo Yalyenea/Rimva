@@ -12,14 +12,25 @@ final class CaptureKeySession {
     private let signature: OSType
     private var handler: EventHandlerRef?
     private var references: [EventHotKeyRef] = []
-    private static let commandOption = UInt32(cmdKey | optionKey)
-    private var action: ((UInt32, Bool) -> Void)?
+    private var action: ((UInt32) -> Void)?
 
     init(signature: OSType) { self.signature = signature }
 
-    func start(_ keys: [UInt32], commandOptionKeys: [UInt32] = [], action: @escaping (UInt32, Bool) -> Void) throws {
+    func start(_ keys: [UInt32], copyKeys: [ShortcutAction: KeyCombination] = [:],
+               action: @escaping (UInt32, ShortcutAction?) -> Void) throws {
         stop()
-        self.action = action
+        var bindings = keys.map { (key: $0, modifiers: UInt32(0), command: ShortcutAction?.none) }
+        for command in [ShortcutAction.copyImage, .copyCompressed] {
+            guard let key = copyKeys[command] else { continue }
+            for code in key.keyCodes {
+                bindings.append((code, key.modifiers, command))
+            }
+        }
+        // Plain keys retain their Carbon IDs. Modified keys include the modifier bits above the key code.
+        self.action = { id in
+            guard let binding = bindings.first(where: { ($0.key | $0.modifiers) == id }) else { return }
+            action(binding.key, binding.command)
+        }
         do {
             var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
             let pointer = Unmanaged.passUnretained(self).toOpaque()
@@ -32,13 +43,12 @@ final class CaptureKeySession {
                 let session = Unmanaged<CaptureKeySession>.fromOpaque(data).takeUnretainedValue()
                 return MainActor.assumeIsolated {
                     guard id.signature == session.signature else { return OSStatus(eventNotHandledErr) }
-                    session.action?(id.id & ~CaptureKeySession.commandOption, id.id & CaptureKeySession.commandOption != 0)
+                    session.action?(id.id)
                     return noErr
                 }
             }, 1, &type, pointer, &handler)
             guard status == noErr else { throw CaptureKeyFailure(status: status) }
-            // Virtual key codes fit in the low byte. Preserve the modifiers in the ID until dispatch.
-            for (key, modifiers) in keys.map({ ($0, UInt32(0)) }) + commandOptionKeys.map({ ($0, Self.commandOption) }) {
+            for (key, modifiers, _) in bindings {
                 var reference: EventHotKeyRef?
                 let id = EventHotKeyID(signature: signature, id: key | modifiers)
                 let status = RegisterEventHotKey(key, modifiers, id, GetEventDispatcherTarget(),
@@ -72,14 +82,80 @@ struct KeyCombination: Codable, Equatable {
     var keyCode: UInt32
     var modifiers: UInt32
     var label: String
+
+    var keyCodes: [UInt32] { [36, 76].contains(keyCode) ? [36, 76] : [keyCode] }
+
+    private static let flags: [(NSEvent.ModifierFlags, Int, String)] = [
+        (.control, controlKey, "⌃"), (.option, optionKey, "⌥"), (.shift, shiftKey, "⇧"), (.command, cmdKey, "⌘")
+    ]
+
+    var menuModifiers: NSEvent.ModifierFlags {
+        Self.flags.reduce(into: []) { result, flag in
+            if modifiers & UInt32(flag.1) != 0 { result.insert(flag.0) }
+        }
+    }
+
+    var menuKey: String {
+        switch keyCode {
+        case 36, 76: return "\r"
+        case 49: return " "
+        case 123: return String(UnicodeScalar(NSLeftArrowFunctionKey)!)
+        case 124: return String(UnicodeScalar(NSRightArrowFunctionKey)!)
+        case 125: return String(UnicodeScalar(NSDownArrowFunctionKey)!)
+        case 126: return String(UnicodeScalar(NSUpArrowFunctionKey)!)
+        default:
+            let name = label.drop(while: { "⌃⌥⇧⌘".contains($0) })
+            if name.first == "F", let number = Int(name.dropFirst()), (1...35).contains(number) {
+                return String(UnicodeScalar(NSF1FunctionKey + number - 1)!)
+            }
+            return name.lowercased()
+        }
+    }
+
+    func matches(_ event: NSEvent) -> Bool {
+        keyCodes.contains(UInt32(event.keyCode)) &&
+            event.modifierFlags.intersection([.command, .option, .control, .shift]) == menuModifiers
+    }
+
+    static func recorded(_ event: NSEvent, keyLabel: String) -> KeyCombination {
+        let used = flags.filter { event.modifierFlags.contains($0.0) }
+        return KeyCombination(keyCode: UInt32(event.keyCode), modifiers: used.reduce(0) { $0 | UInt32($1.1) },
+                              label: used.map(\.2).joined() + keyLabel)
+    }
+
+    var conflictsWithEditor: Bool {
+        switch menuModifiers {
+        case .command: return [",", "q", "o", "s", "w", "z", "x", "c", "v", "a"].contains(menuKey)
+        case [.command, .shift]: return ["s", "z"].contains(menuKey)
+        case .option, [.option, .shift]: return (123...126).contains(keyCode)
+        default: return false
+        }
+    }
 }
 
 enum ShortcutAction: UInt32, CaseIterable, Identifiable {
     case area = 1, window = 2, fullScreen = 3
     case launcher = 4, scrolling = 5, recording = 6
 
-    // Presentation order is independent of the persistent Carbon action IDs.
-    static var allCases: [ShortcutAction] { [.launcher, .area, .window, .fullScreen, .scrolling, .recording] }
+    case copyImage, copyCompressed, copyText
+
+    static let globalActions: [ShortcutAction] = [.launcher, .area, .window, .fullScreen, .scrolling, .recording]
+    static let copyActions: [ShortcutAction] = [.copyImage, .copyCompressed, .copyText]
+    static let allCases = globalActions + copyActions
+    static let defaultCopyKeys = copyActions.reduce(into: [ShortcutAction: KeyCombination]()) {
+        $0[$1] = $1.defaultKey
+    }
+
+    var defaultKey: KeyCombination? {
+        switch self {
+        case .copyImage: KeyCombination(keyCode: 36, modifiers: UInt32(cmdKey), label: "⌘↵")
+        case .copyCompressed: KeyCombination(keyCode: 36, modifiers: UInt32(optionKey | cmdKey), label: "⌥⌘↵")
+        case .copyText: KeyCombination(keyCode: UInt32(kVK_ANSI_C), modifiers: UInt32(shiftKey | cmdKey), label: "⇧⌘C")
+        default: nil
+        }
+    }
+
+    var isCopyAction: Bool { Self.copyActions.contains(self) }
 
     var id: UInt32 { rawValue }
     var title: String {
@@ -90,6 +166,9 @@ enum ShortcutAction: UInt32, CaseIterable, Identifiable {
         case .launcher: return L("截图入口")
         case .scrolling: return L("长截屏")
         case .recording: return L("屏幕录制")
+        case .copyImage: return L("复制成图")
+        case .copyCompressed: return L("压缩复制")
+        case .copyText: return L("复制文字")
         }
     }
 
@@ -102,6 +181,9 @@ enum ShortcutAction: UInt32, CaseIterable, Identifiable {
         case .launcher: return "captureShortcut.launcher"
         case .scrolling: return "captureShortcut.scrolling"
         case .recording: return "captureShortcut.recording"
+        case .copyImage: return "editorShortcut.copyImage"
+        case .copyCompressed: return "editorShortcut.copyCompressed"
+        case .copyText: return "editorShortcut.copyText"
         }
     }
 }
@@ -119,7 +201,11 @@ final class HotKey: ObservableObject {
     private var errorKey: String?
     private let registersShortcuts: Bool
 
-    init(registersShortcuts: Bool = true) {
+    private let storage: UserDefaults
+    @Published private(set) var errorAction: ShortcutAction?
+
+    init(registersShortcuts: Bool = true, storage: UserDefaults = .standard) {
+        self.storage = storage
         self.registersShortcuts = registersShortcuts
         languageObserver = NotificationCenter.default.publisher(for: .rimvaLanguageChanged)
             .sink { [weak self] _ in
@@ -147,30 +233,35 @@ final class HotKey: ObservableObject {
                 return noErr
             }, 1, &type, pointer, &handler)
         }
-        var restoredError: String?
+        var restoredError: (String, ShortcutAction)?
         for action in ShortcutAction.allCases {
-            if let data = UserDefaults.standard.data(forKey: action.storageKey),
-               let key = try? JSONDecoder().decode(KeyCombination.self, from: data) {
+            if let data = storage.data(forKey: action.storageKey) {
+                if let key = try? JSONDecoder().decode(KeyCombination?.self, from: data) {
+                    set(key, for: action)
+                }
+            } else if let key = action.defaultKey {
                 set(key, for: action)
-                if let errorKey { restoredError = errorKey }
             }
+            if let errorKey, let errorAction { restoredError = (errorKey, errorAction) }
         }
         let initializationKey = "captureShortcut.launcher.initialized"
-        if !UserDefaults.standard.bool(forKey: initializationKey) {
+        if !storage.bool(forKey: initializationKey) {
             // Remember first use even when registration fails or the user later clears it.
-            UserDefaults.standard.set(true, forKey: initializationKey)
-            if UserDefaults.standard.data(forKey: ShortcutAction.launcher.storageKey) == nil {
+            storage.set(true, forKey: initializationKey)
+            if storage.data(forKey: ShortcutAction.launcher.storageKey) == nil {
                 set(KeyCombination(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(controlKey | optionKey), label: "⌃⌥S"), for: .launcher)
-                if let errorKey { restoredError = errorKey }
+                if let errorKey { restoredError = (errorKey, .launcher) }
             }
         }
-        if let restoredError { reportError(restoredError) }
+        if let (key, action) = restoredError { reportError(key, for: action) }
     }
 
     deinit {
         for reference in references.values { UnregisterEventHotKey(reference) }
         if let handler { RemoveEventHandler(handler) }
     }
+
+    var copyKeys: [ShortcutAction: KeyCombination] { combinations.filter { $0.key.isCopyAction } }
 
     func combination(for action: ShortcutAction) -> KeyCombination? { combinations[action] }
 
@@ -180,31 +271,41 @@ final class HotKey: ObservableObject {
         if let next {
             let reserved = next.modifiers == UInt32(cmdKey | shiftKey)
                 && [UInt32(kVK_ANSI_3), UInt32(kVK_ANSI_4), UInt32(kVK_ANSI_5)].contains(next.keyCode)
-            guard !reserved else { reportError("该组合键用于系统截图，请换一个。"); return }
-            let duplicate = combinations.contains { other, combination in
-                other != action && combination.keyCode == next.keyCode && combination.modifiers == next.modifiers
+            guard !reserved else { reportError("该组合键用于系统截图，请换一个。", for: action); return }
+            if next.menuKey.count != 1 {
+                reportError("无法使用此按键，请换一个。", for: action)
+                return
             }
-            guard !duplicate else { reportError("该组合键已用于其他截图操作，请换一个。"); return }
+            if action.isCopyAction && next.conflictsWithEditor {
+                reportError("该快捷键与编辑器操作冲突，请换一个。", for: action)
+                return
+            }
+            let duplicate = combinations.contains { other, combination in
+                other != action && combination.keyCodes.contains(next.keyCode) && combination.modifiers == next.modifiers
+            }
+            guard !duplicate else { reportError("该组合键已用于其他截图操作，请换一个。", for: action); return }
             // Keep the working shortcut registered until its replacement succeeds.
-            if registersShortcuts {
+            if registersShortcuts && !action.isCopyAction {
                 let id = EventHotKeyID(signature: shortcutSignature, id: action.rawValue)
                 // Exclusive registration reports an existing owner instead of sharing its keystrokes.
                 let result = RegisterEventHotKey(next.keyCode, next.modifiers, id, GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &newReference)
-                guard result == noErr else { reportError("快捷键已被占用，请换一个。"); return }
+                guard result == noErr else { reportError("快捷键已被占用，请换一个。", for: action); return }
             }
         }
         if let reference = references[action] { UnregisterEventHotKey(reference) }
         references[action] = newReference
         combinations[action] = next
-        if let next, let data = try? JSONEncoder().encode(next) {
-            UserDefaults.standard.set(data, forKey: action.storageKey)
+        if next == action.defaultKey {
+            storage.removeObject(forKey: action.storageKey)
         } else {
-            UserDefaults.standard.removeObject(forKey: action.storageKey)
+            // JSON null records an explicitly cleared shortcut across launches.
+            storage.set(try? JSONEncoder().encode(next), forKey: action.storageKey)
         }
         reportError(nil)
     }
 
-    fileprivate func reportError(_ key: String?) {
+    fileprivate func reportError(_ key: String?, for action: ShortcutAction? = nil) {
+        errorAction = key == nil ? nil : action ?? recordingAction
         errorKey = key
         error = key.map { L($0) }
     }
@@ -348,14 +449,7 @@ final class RecorderButton: NSButton {
             hotKey?.reportError("请搭配 ⌘、⌃ 或 ⌥ 录入。")
             return
         }
-        var modifiers: UInt32 = 0
-        var label = ""
-        if flags.contains(.control) { modifiers |= UInt32(controlKey); label += "⌃" }
-        if flags.contains(.option) { modifiers |= UInt32(optionKey); label += "⌥" }
-        if flags.contains(.shift) { modifiers |= UInt32(shiftKey); label += "⇧" }
-        if flags.contains(.command) { modifiers |= UInt32(cmdKey); label += "⌘" }
-        label += keyLabel(for: event)
-        record(KeyCombination(keyCode: UInt32(event.keyCode), modifiers: modifiers, label: label))
+        record(.recorded(event, keyLabel: keyLabel(for: event)))
     }
 
     private func record(_ combination: KeyCombination) {
@@ -365,7 +459,7 @@ final class RecorderButton: NSButton {
 
     private func keyLabel(for event: NSEvent) -> String {
         switch event.keyCode {
-        case 36, 76: return "↩"
+        case 36, 76: return "↵"
         case 49: return "Space"
         case 123: return "←"
         case 124: return "→"
@@ -376,7 +470,7 @@ final class RecorderButton: NSButton {
                scalar.value >= 0xF704 && scalar.value <= 0xF726 {
                 return "F\(scalar.value - 0xF704 + 1)"
             }
-            return event.charactersIgnoringModifiers?.uppercased() ?? ""
+            return event.characters(byApplyingModifiers: [])?.uppercased() ?? ""
         }
     }
 }
