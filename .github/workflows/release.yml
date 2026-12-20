@@ -40,11 +40,8 @@ jobs:
           fi
           echo "value=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Install just
-        run: brew install just
-
       - name: Run tests
-        run: just test
+        run: swift test --configuration release --scratch-path .tmp/swift-build
 
       - name: Report test crashes
         if: failure()
