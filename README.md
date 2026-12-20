@@ -183,3 +183,7 @@ Run the Release workflow manually in Actions to produce build artifacts without 
 - `Sources/RimvaCore/`: image rendering, scrolling stitcher, background models, and localization resources.
 - `Tests/RimvaCoreTests/`: rendering, stitching, background, and localization tests.
 - `Tests/RimvaTests/`: editor state, tool shortcuts, capture selection, and export tests.
+
+## License
+
+[MIT](LICENSE)

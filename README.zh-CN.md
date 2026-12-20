@@ -165,3 +165,7 @@ GitHub Actions 在 macOS 上运行测试、构建 Apple 芯片与 Intel 通用�
 - `Sources/RimvaCore/`：图片合成、滚动拼接、背景模型与本地化资源。
 - `Tests/RimvaCoreTests/`：合成、拼接、背景和本地化测试。
 - `Tests/RimvaTests/`：编辑状态、工具快捷键、截图选区与导出测试。
+
+## 许可证
+
+[MIT](LICENSE)
