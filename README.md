@@ -1,3 +1,10 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/icon-dark.png">
+    <img src=".github/assets/icon-light.png" alt="Rimva icon" width="88" height="88">
+  </picture>
+</p>
+
 # Rimva
 
 English | [简体中文](README.zh-CN.md)
