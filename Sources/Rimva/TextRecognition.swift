@@ -37,6 +37,8 @@ enum TextRecognition {
         let text: String
         let rect: CGRect
         let band: Int
+        let confidence: Float
+        let verticalMargin: CGFloat
     }
 
     private static func recognize(_ image: CGImage, cancellation: Cancellation) throws -> String {
@@ -71,8 +73,8 @@ enum TextRecognition {
                 }
                 try Task.checkCancellation()
                 return (request.results ?? []).compactMap { observation in
-                    guard let text = observation.topCandidates(1).first?.string,
-                          !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+                    guard let candidate = observation.topCandidates(1).first,
+                          !candidate.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
                     let bounds = observation.boundingBox
                     let rect = CGRect(x: bounds.minX * CGFloat(band.width),
                                       y: CGFloat(top) + (1 - bounds.maxY) * CGFloat(band.height),
@@ -81,11 +83,21 @@ enum TextRecognition {
                     // Each line belongs to one non-overlapping core, even when it appears
                     // in both neighboring bands. Identical lines at different positions survive.
                     guard rect.midY >= CGFloat(start), rect.midY < CGFloat(end) else { return nil }
-                    return Fragment(text: text, rect: rect, band: bandIndex)
+                    let margin = min(rect.minY - CGFloat(top), CGFloat(bottom) - rect.maxY)
+                    return Fragment(text: candidate.string, rect: rect, band: bandIndex,
+                                    confidence: candidate.confidence, verticalMargin: margin)
                 }
             }
-            for fragment in bandFragments where !fragments.contains(where: { sameSeamFragment($0, fragment) }) {
-                fragments.append(fragment)
+            for fragment in bandFragments {
+                if let index = fragments.firstIndex(where: { sameSeamLine($0, fragment) }) {
+                    // Prefer the recognition with higher confidence (or more surrounding band context)
+                    // so a misread seam fragment never overrides or duplicates the cleaner pass.
+                    if isBetterFragment(fragment, than: fragments[index]) {
+                        fragments[index] = fragment
+                    }
+                } else {
+                    fragments.append(fragment)
+                }
             }
         }
         try Task.checkCancellation()
@@ -93,14 +105,21 @@ enum TextRecognition {
     }
 
     /// Vision can shift a seam-crossing bounding box slightly between neighboring bands,
-    /// placing the same line on both sides of the core boundary. Deduplicate only exact
-    /// overlapping matches from different bands so repeated real text stays intact.
-    private static func sameSeamFragment(_ lhs: Fragment, _ rhs: Fragment) -> Bool {
-        guard lhs.band != rhs.band, lhs.text == rhs.text else { return false }
+    /// placing the same line on both sides of the core boundary and sometimes producing
+    /// different text. Deduplicate by spatial overlap across different bands only.
+    private static func sameSeamLine(_ lhs: Fragment, _ rhs: Fragment) -> Bool {
+        guard lhs.band != rhs.band else { return false }
         let intersection = lhs.rect.intersection(rhs.rect)
         guard !intersection.isNull else { return false }
         let minArea = min(lhs.rect.width * lhs.rect.height, rhs.rect.width * rhs.rect.height)
         return minArea > 0 && (intersection.width * intersection.height) / minArea > 0.5
+    }
+
+    private static func isBetterFragment(_ candidate: Fragment, than existing: Fragment) -> Bool {
+        if candidate.confidence != existing.confidence {
+            return candidate.confidence > existing.confidence
+        }
+        return candidate.verticalMargin > existing.verticalMargin
     }
 
     private static func lines(from fragments: [Fragment]) -> String {
