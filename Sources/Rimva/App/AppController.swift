@@ -986,20 +986,35 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
     }
 
-    // Menu bar counterpart of AppIcon.icon: selection corners around a card.
+    // Menu bar counterpart of AppIcon.icon: overlapping rounded frames with a corner mark.
     private static let statusImage: NSImage = {
-        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { bounds in
             NSColor.black.set()
-            let corners = NSBezierPath()
-            for (x, y, dx, dy) in [(1.75, 1.75, 1.0, 1.0), (16.25, 1.75, -1.0, 1.0), (16.25, 16.25, -1.0, -1.0), (1.75, 16.25, 1.0, -1.0)] {
-                corners.move(to: NSPoint(x: x, y: y + 3.25 * dy))
-                corners.appendArc(from: NSPoint(x: x, y: y), to: NSPoint(x: x + 3.25 * dx, y: y), radius: 1.75)
-                corners.line(to: NSPoint(x: x + 3.25 * dx, y: y))
-            }
-            corners.lineWidth = 1.5
-            corners.lineCapStyle = .round
-            corners.stroke()
-            NSBezierPath(roundedRect: NSRect(x: 5, y: 5.75, width: 8, height: 6.5), xRadius: 1.5, yRadius: 1.5).fill()
+            let backRect = NSRect(x: 2.0, y: 5.75, width: 10.25, height: 10.25)
+            let frontRect = NSRect(x: 5.75, y: 2.0, width: 10.25, height: 10.25)
+
+            // Exclude the front card area with an even-odd clip so the rear outline stops cleanly on any backing store.
+            NSGraphicsContext.saveGraphicsState()
+            let clip = NSBezierPath(rect: bounds)
+            clip.append(NSBezierPath(roundedRect: frontRect.insetBy(dx: -0.25, dy: -0.25), xRadius: 2.5, yRadius: 2.5))
+            clip.windingRule = .evenOdd
+            clip.addClip()
+            let back = NSBezierPath(roundedRect: backRect.insetBy(dx: 0.7, dy: 0.7), xRadius: 2.0, yRadius: 2.0)
+            back.lineWidth = 1.4
+            back.stroke()
+            NSGraphicsContext.restoreGraphicsState()
+
+            let front = NSBezierPath(roundedRect: frontRect.insetBy(dx: 0.7, dy: 0.7), xRadius: 2.0, yRadius: 2.0)
+            front.lineWidth = 1.45
+            front.stroke()
+
+            let mark = NSBezierPath()
+            mark.move(to: NSPoint(x: 8.45, y: 7.4))
+            mark.appendArc(from: NSPoint(x: 8.45, y: 9.55), to: NSPoint(x: 10.6, y: 9.55), radius: 0.85)
+            mark.line(to: NSPoint(x: 10.6, y: 9.55))
+            mark.lineWidth = 1.35
+            mark.lineCapStyle = .round
+            mark.stroke()
             return true
         }
         image.isTemplate = true
