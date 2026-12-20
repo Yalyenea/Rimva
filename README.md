@@ -72,7 +72,7 @@ Open Editor After Capture is off by default. After copying or saving, Rimva retu
 
 After the confirmation disappears, `⌃⌥S` → `5` restores the latest original if the editor is empty. Existing edits are preserved. If automatic output is disabled or fails, Rimva opens the editor to retain the image.
 
-For scrolling capture, select the scrolling content, excluding fixed sidebars and scrollbars. Scroll down manually in sections; Rimva captures intermediate frames and stitches overlapping content. Before scrolling begins, the first screen stays live so caret and hover changes do not trigger a matching warning. Choose Done to apply automatic output actions, or Open in Editor to continue editing. If matching is unreliable, you can roll back, select a new region, or keep the portion already stitched. Auto-scroll and screenshot clarity checks are tracked in [TODO.md](TODO.md).
+For scrolling capture, select the scrolling content, excluding fixed sidebars and scrollbars. Scroll down manually in sections; Rimva captures intermediate frames and stitches overlapping content. Before scrolling begins, the first screen stays live so caret and hover changes do not trigger a matching warning. Choose Done to apply automatic output actions, or Open in Editor to continue editing. If matching is unreliable, you can roll back, select a new region, or keep the portion already stitched.
 
 The first capture requires screen recording access in System Settings.
 
@@ -183,4 +183,3 @@ Run the Release workflow manually in Actions to produce build artifacts without 
 - `Sources/RimvaCore/`: image rendering, scrolling stitcher, background models, and localization resources.
 - `Tests/RimvaCoreTests/`: rendering, stitching, background, and localization tests.
 - `Tests/RimvaTests/`: editor state, tool shortcuts, capture selection, and export tests.
-- `PLAN.md`: early product planning.
