@@ -14,6 +14,7 @@ Highlights in Rimva v0.2.0:
 - Stabilized manual scrolling capture and reduced stitching overhead.
 - Compacted capture completion feedback.
 - Reduced idle memory footprint and guarded image import decoding and export writes.
+- Converted bundled background presets to HEIC, cutting the release download from ~63 MB to a few MB with no visible quality loss.
 
 ### Install
 
@@ -49,6 +50,7 @@ Rimva v0.2.0 主要更新：
 - 提升手动长截屏稳定性并降低拼接开销。
 - 精简截图完成提示条。
 - 降低空闲内存占用，并完善图片导入解码与导出写入保护。
+- 内置背景预设改为 HEIC 编码，在无明显画质损失的前提下将安装包从约 63 MB 缩小到几 MB。
 
 #### 安装
 

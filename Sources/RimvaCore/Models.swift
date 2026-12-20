@@ -36,8 +36,8 @@ public enum BackgroundPreset: String, CaseIterable, Codable, Identifiable {
 
     public var imageURL: URL {
         // Presets are required package assets, independent of the user's image library.
-        guard let url = Bundle.module.url(forResource: resourceName, withExtension: "png") else {
-            preconditionFailure("Missing bundled preset: \(resourceName).png")
+        guard let url = Bundle.module.url(forResource: resourceName, withExtension: "heic") else {
+            preconditionFailure("Missing bundled preset: \(resourceName).heic")
         }
         return url
     }
