@@ -36,6 +36,7 @@ enum TextRecognition {
     private struct Fragment {
         let text: String
         let rect: CGRect
+        let band: Int
     }
 
     private static func recognize(_ image: CGImage, cancellation: Cancellation) throws -> String {
@@ -44,6 +45,7 @@ enum TextRecognition {
         let overlap = 256
         for start in stride(from: 0, to: image.height, by: bandHeight) {
             try Task.checkCancellation()
+            let bandIndex = start / bandHeight
             let end = min(start + bandHeight, image.height)
             let top = max(0, start - overlap)
             let bottom = min(image.height, end + overlap)
@@ -79,13 +81,26 @@ enum TextRecognition {
                     // Each line belongs to one non-overlapping core, even when it appears
                     // in both neighboring bands. Identical lines at different positions survive.
                     guard rect.midY >= CGFloat(start), rect.midY < CGFloat(end) else { return nil }
-                    return Fragment(text: text, rect: rect)
+                    return Fragment(text: text, rect: rect, band: bandIndex)
                 }
             }
-            fragments.append(contentsOf: bandFragments)
+            for fragment in bandFragments where !fragments.contains(where: { sameSeamFragment($0, fragment) }) {
+                fragments.append(fragment)
+            }
         }
         try Task.checkCancellation()
         return lines(from: fragments)
+    }
+
+    /// Vision can shift a seam-crossing bounding box slightly between neighboring bands,
+    /// placing the same line on both sides of the core boundary. Deduplicate only exact
+    /// overlapping matches from different bands so repeated real text stays intact.
+    private static func sameSeamFragment(_ lhs: Fragment, _ rhs: Fragment) -> Bool {
+        guard lhs.band != rhs.band, lhs.text == rhs.text else { return false }
+        let intersection = lhs.rect.intersection(rhs.rect)
+        guard !intersection.isNull else { return false }
+        let minArea = min(lhs.rect.width * lhs.rect.height, rhs.rect.width * rhs.rect.height)
+        return minArea > 0 && (intersection.width * intersection.height) / minArea > 0.5
     }
 
     private static func lines(from fragments: [Fragment]) -> String {
