@@ -117,6 +117,11 @@ import ImageIO
         }
     }
 
+    func originalFileURL(for entry: Entry) async -> URL? {
+        await pendingWrites[entry.id]?.value
+        return pendingImages[entry.id] == nil ? entry.fileURL : nil
+    }
+
     func image(for entry: Entry) async throws -> CGImage {
         if let image = pendingImages[entry.id] { return image }
         return try await Task.detached(priority: .userInitiated) {
