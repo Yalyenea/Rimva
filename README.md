@@ -109,6 +109,8 @@ For automatic compression, enable **Settings → Capture → Auto copy**, then c
 
 Rimva uses the width to scale tall screenshots, keeps transparency in PNG, and uses JPEG only when it saves at least 15% over PNG. If compression would not reduce the size, Rimva copies the original PNG. The confirmation shows the clipboard size. Saved PNGs and capture history keep their original resolution.
 
+When a matching local image exists, Rimva includes its file URL on the clipboard under `app.rimva.image-file-url`. ClipMint can use this path to preview and copy the full-resolution file. Other apps with clipboard access can also read the path. If unsaved edits have no matching file, Rimva copies only the image data.
+
 Choose Copy text at the top right, or press `⇧⌘C`, to recognize the current image with its crop, annotations, and redactions applied. Recognition runs on the Mac, detects languages automatically, and preserves recognized line breaks, including in long screenshots. An empty result leaves the clipboard unchanged.
 
 Press `O` to select text directly in the image, then press `⌘C` or choose Copy text in the floating bar. Press `O` again, Escape, or Done to return to editing. Image text selection requires a Mac that supports Live Text.

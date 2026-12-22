@@ -33,6 +33,8 @@ enum CopyQuality: String, CaseIterable {
 
 struct ClipboardImage {
     static let jpeg = NSPasteboard.PasteboardType(UTType.jpeg.identifier)
+    // Keep image pastes as PNG/JPEG. A public.file-url representation would turn them into file pastes.
+    static let fileURLType = NSPasteboard.PasteboardType("app.rimva.image-file-url")
     let data: Data
     let type: NSPasteboard.PasteboardType
     let width: Int

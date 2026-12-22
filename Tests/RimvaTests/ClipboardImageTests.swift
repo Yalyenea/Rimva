@@ -4,6 +4,38 @@ import XCTest
 @testable import Rimva
 
 final class ClipboardImageTests: XCTestCase {
+    @MainActor func testSavedCopyPublishesOneItemWithoutReplacingNewerClipboardContents() throws {
+        let board = NSPasteboard(name: .init("Rimva.ClipboardImageTests.\(UUID())"))
+        defer { board.releaseGlobally() }
+        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent(".tmp/Rimva 截图 #\(UUID())")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let image = try XCTUnwrap(SampleImage.make())
+        let png = try ImageExporter.png(image)
+        let url = try ImageExporter.saveAutomatically(png: png, in: folder)
+        XCTAssertEqual(ImageExporter.matchingFile(url, png: try ImageExporter.png(image)), url)
+        let output = try ClipboardImage.make(image, quality: .small, originalPNG: png)
+        XCTAssertTrue(try ImageExporter.copy(output, fileURL: url, to: board, ifUnchangedSince: board.changeCount))
+        XCTAssertEqual(board.pasteboardItems?.count, 1)
+        let item = try XCTUnwrap(board.pasteboardItems?.first)
+        XCTAssertEqual(item.data(forType: output.type), output.data)
+        XCTAssertEqual(item.string(forType: .init("app.rimva.image-file-url")), url.absoluteString)
+        XCTAssertFalse(item.types.contains(.fileURL))
+
+        let version = board.changeCount
+        board.clearContents()
+        board.setString("newer", forType: .string)
+        XCTAssertFalse(try ImageExporter.copy(output, fileURL: url, to: board, ifUnchangedSince: version))
+        XCTAssertEqual(board.string(forType: .string), "newer")
+
+        try Data(repeating: 0, count: png.count).write(to: url)
+        let source = ImageExporter.matchingFile(url, png: png)
+        XCTAssertNil(source)
+        try ImageExporter.copy(output, fileURL: source, to: board)
+        XCTAssertNil(board.string(forType: ClipboardImage.fileURLType))
+        XCTAssertEqual(board.data(forType: output.type), output.data)
+    }
+
     func testLongCapturePreservesWidthAndSmallCapturesStayLossless() throws {
         let context = try XCTUnwrap(CGContext(data: nil, width: 1440, height: 3600, bitsPerComponent: 8,
                                             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),

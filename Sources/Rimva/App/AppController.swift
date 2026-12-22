@@ -206,6 +206,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                                 sourceFrame: CGRect?) async {
         var outputError: Error?
         var copyMessage: String?
+        var clipboardImage: ClipboardImage?
         var savedFile: URL?
         var saveData: Data?
         if copy || save {
@@ -221,11 +222,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                     }
                 }.value
                 if save { saveData = png }
-                if copy, clipboardRevision == clipboardVersion, NSPasteboard.general.changeCount == boardVersion {
-                    let output = try result.get()
-                    try ImageExporter.copy(output)
-                    copyMessage = quality == nil ? L("已复制") : output.message(includeDimensions: false)
-                }
+                if copy { clipboardImage = try result.get() }
             } catch { outputError = error }
         }
         if let saveData {
@@ -239,6 +236,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             } catch { outputError = error }
         }
         let entry = history.record(image, savedFile: savedFile, windowBounds: windowBounds)
+        if let output = clipboardImage {
+            var source = savedFile
+            // The history archive contains the original, without any rendered effects.
+            if source == nil, !style.enabled, !style.rounded || style.radius == 0, style.contentOpacity == 1 {
+                source = await history.originalFileURL(for: entry)
+            }
+            do {
+                if clipboardRevision == clipboardVersion,
+                   try ImageExporter.copy(output, fileURL: source, ifUnchangedSince: boardVersion) {
+                    copyMessage = quality == nil ? L("已复制") : output.message(includeDimensions: false)
+                }
+            } catch { outputError = error }
+        }
         // History owns pixels until its write succeeds; an idle app only needs the entry.
         latestCapture = entry
         // Editing or importing during capture/export must never lose the current document.
@@ -672,9 +682,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 let output = try await Task.detached(priority: .userInitiated) {
                     try ClipboardImage.make(image, quality: quality)
                 }.value
+                let source = await self.history.originalFileURL(for: entry)
                 try Task.checkCancellation()
-                guard self.clipboardRevision == version, NSPasteboard.general.changeCount == boardVersion else { return }
-                try ImageExporter.copy(output)
+                guard self.clipboardRevision == version,
+                      try ImageExporter.copy(output, fileURL: source, ifUnchangedSince: boardVersion) else { return }
                 self.session.notify(compressed ? output.message() : L("已复制"))
             } catch is CancellationError {
             } catch { self.showError(error) }
@@ -738,17 +749,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let state = session.state, style = session.effectiveStyle
         let appearance = preferences.renderAppearance
         let revision = session.revision
+        let savedFile = session.hasUnsavedChanges ? nil : session.savedURL
         historyCopyTask = Task {
             do {
-                let output = try await Task.detached(priority: .userInitiated) {
+                let (output, source) = try await Task.detached(priority: .userInitiated) {
                     try autoreleasepool {
                         let rendered = try ImageRenderer.render(image: image, state: state, style: style, appearance: appearance)
-                        return try ClipboardImage.make(rendered, quality: quality)
+                        let png = try ImageExporter.png(rendered)
+                        let output = try ClipboardImage.make(rendered, quality: quality, originalPNG: png)
+                        return (output, ImageExporter.matchingFile(savedFile, png: png))
                     }
                 }.value
                 try Task.checkCancellation()
-                guard self.clipboardRevision == version, NSPasteboard.general.changeCount == boardVersion else { return }
-                try ImageExporter.copy(output)
+                guard self.clipboardRevision == version,
+                      try ImageExporter.copy(output, fileURL: source, ifUnchangedSince: boardVersion) else { return }
                 if self.session.revision == revision, self.preferences.renderAppearance == appearance { self.session.markCopied() }
                 self.session.notify(compressed ? output.message() : L("已复制成图，可继续编辑。"))
             } catch is CancellationError {

@@ -35,9 +35,27 @@ enum ImageExporter {
         try copy(ClipboardImage.make(image, quality: nil))
     }
 
-    @MainActor static func copy(_ output: ClipboardImage) throws {
-        NSPasteboard.general.clearContents()
-        guard NSPasteboard.general.setData(output.data, forType: output.type) else { throw ExportError.clipboard }
+    @MainActor @discardableResult
+    static func copy(_ output: ClipboardImage, fileURL: URL? = nil, to board: NSPasteboard = .general,
+                     ifUnchangedSince version: Int? = nil) throws -> Bool {
+        let item = NSPasteboardItem()
+        guard item.setData(output.data, forType: output.type) else { throw ExportError.clipboard }
+        if let fileURL, fileURL.isFileURL {
+            guard item.setString(fileURL.absoluteString, forType: ClipboardImage.fileURLType) else { throw ExportError.clipboard }
+        }
+        if let version, board.changeCount != version { return false }
+        board.clearContents()
+        guard board.writeObjects([item]) else { throw ExportError.clipboard }
+        return true
+    }
+
+    // The saved snapshot can still be stale if another app replaced the image on disk.
+    static func matchingFile(_ url: URL?, png: Data) -> URL? {
+        guard let url, url.isFileURL,
+              let values = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+              values.isRegularFile == true, values.fileSize == png.count,
+              let data = try? Data(contentsOf: url, options: .mappedIfSafe), data == png else { return nil }
+        return url
     }
 
     @MainActor static func copy(text: String) throws {
