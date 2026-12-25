@@ -79,11 +79,22 @@ enum ImageExporter {
 
     static func saveAutomatically(png data: Data, in folder: URL) throws -> URL {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return try saveNewPNG(data, to: folder.appendingPathComponent(suggestedName()), addSuffixOnConflict: true)
+    }
+
+    @discardableResult
+    static func saveNewPNG(_ data: Data, to destination: URL, addSuffixOnConflict: Bool = false) throws -> URL {
+        let folder = destination.deletingLastPathComponent()
         let temporary = folder.appendingPathComponent(".rimva-export-\(UUID().uuidString)")
-        try data.write(to: temporary, options: .withoutOverwriting)
+        do {
+            try data.write(to: temporary, options: .withoutOverwriting)
+        } catch let error as CocoaError {
+            let path = error.code == .fileNoSuchFile ? folder.path : destination.path
+            throw CocoaError(error.code, userInfo: [NSFilePathErrorKey: path, NSUnderlyingErrorKey: error])
+        }
         defer { try? FileManager.default.removeItem(at: temporary) }
-        let name = (suggestedName() as NSString).deletingPathExtension
-        var url = folder.appendingPathComponent(name + ".png")
+        let name = destination.deletingPathExtension().lastPathComponent
+        var url = destination
         var suffix = 2
         // Publish complete bytes atomically, refusing a concurrent capture's destination.
         // Foundation's atomic and withoutOverwriting options cannot be combined.
@@ -91,6 +102,9 @@ enum ImageExporter {
             let error = errno
             guard error == EEXIST else {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(error), userInfo: [NSFilePathErrorKey: url.path])
+            }
+            guard addSuffixOnConflict else {
+                throw CocoaError(.fileWriteFileExists, userInfo: [NSFilePathErrorKey: url.path])
             }
             url = folder.appendingPathComponent("\(name) \(suffix).png")
             suffix += 1

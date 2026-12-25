@@ -37,6 +37,7 @@ Requires macOS 14 or later. Supports Apple silicon and Intel Macs.
 - English and Simplified Chinese, system language and appearance, and Rosé Pine and Standard themes.
 - Configurable global and copy shortcuts, automatic copying and saving, and PNG export.
 - Quiet launch at login and an optional menu bar icon.
+- An optional [command-line tool](#command-line-tool) for applying the current style to an image.
 
 The editor's background button opens a floating panel. It shares styles with Settings, so changes stay in sync. The eye button beside it hides or restores the background for the current image. Padding sets the image margins directly.
 
@@ -124,6 +125,20 @@ Image imports are checked before decoding: up to 32,768 pixels per side and 100 
 Closing the editor releases its image and previews. After capture writes finish and the app is idle for five seconds, Rimva returns unused allocator pages to the system. Opening a window or starting capture cancels pending reclamation.
 
 Quiet Launch at Login runs Rimva in the background. If the menu bar icon is hidden, press `⌃⌥S` → `6` to open Settings.
+
+## Command-line tool
+
+Turn on **Settings → General → Command-line tool** to install `~/.local/bin/rimva`. Turn it off to remove the link. The command updates with the app when you replace Rimva in the same location.
+
+```sh
+rimva beautify screenshot.png
+rimva beautify photo.jpg -o result.png
+rimva --help
+```
+
+The first command writes `screenshot-rimva.png` next to the original. Use `-o` or `--output` to choose a PNG path. The command prints the saved path and never overwrites existing files.
+
+Rimva applies your saved style and appearance to a PNG or JPEG, even when the app is closed. If your shell cannot find `rimva`, run `~/.local/bin/rimva` directly or add `~/.local/bin` to your `PATH`.
 
 ## Development
 

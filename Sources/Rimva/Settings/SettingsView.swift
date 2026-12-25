@@ -10,6 +10,8 @@ struct SettingsView: View {
     @State private var previewAppearance: RenderAppearance = .light
     @State private var previewError: String?
     @State private var elementPermissionGranted = false
+    @State private var cliInstalled = false
+    @State private var cliError: String?
 
     private var palette: ThemePalette { preferences.palette }
     private let optionWidth: CGFloat = 240
@@ -48,14 +50,18 @@ struct SettingsView: View {
         .background(InitialFocusReset())
         .focusEffectDisabled()
         .onAppear {
-            preferences.refreshSystemStatus()
-            elementPermissionGranted = CaptureElementLookup.permissionGranted
+            refreshSystemStatus()
             previewAppearance = preferences.renderAppearance
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            preferences.refreshSystemStatus()
-            elementPermissionGranted = CaptureElementLookup.permissionGranted
+            refreshSystemStatus()
         }
+    }
+
+    private func refreshSystemStatus() {
+        preferences.refreshSystemStatus()
+        elementPermissionGranted = CaptureElementLookup.permissionGranted
+        cliInstalled = CLIInstallation.current.isInstalled
     }
 
     private var preferencesColumn: some View {
@@ -107,7 +113,29 @@ struct SettingsView: View {
                     .font(.system(size: 11)).foregroundStyle(Color(nsColor: palette.secondary))
                     .fixedSize(horizontal: false, vertical: true).padding(.top, 6)
             }
+            settingsRow(L("命令行工具")) {
+                Text("~/.local/bin/rimva")
+                    .font(.system(size: 11, design: .monospaced)).foregroundStyle(Color(nsColor: palette.secondary))
+                    .textSelection(.enabled)
+                Toggle(L("命令行工具"), isOn: Binding(get: { cliInstalled }, set: setCLIInstalled))
+                    .labelsHidden().toggleStyle(ThemedToggleStyle())
+                    .help(L("安装后可运行 rimva beautify image.png"))
+            }
+            if let cliError { errorText(cliError).padding(.top, 6) }
         }
+    }
+
+    private func setCLIInstalled(_ enabled: Bool) {
+        let installation = CLIInstallation.current
+        do {
+            try installation.setInstalled(enabled)
+            cliError = nil
+        } catch CocoaError.fileWriteFileExists {
+            cliError = L("~/.local/bin/rimva 已被占用，请先移走同名文件。")
+        } catch {
+            cliError = error.localizedDescription
+        }
+        cliInstalled = installation.isInstalled
     }
 
     private func setShortcut(_ key: KeyCombination?, for action: ShortcutAction) {

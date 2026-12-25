@@ -321,3 +321,10 @@
 "全局快捷键" = "全局快捷键";
 "无法使用此按键，请换一个。" = "无法使用此按键，请换一个。";
 "压缩截图" = "压缩";
+"命令行工具" = "命令行工具";
+"安装后可运行 rimva beautify image.png" = "安装后可运行 rimva beautify image.png";
+"~/.local/bin/rimva 已被占用，请先移走同名文件。" = "~/.local/bin/rimva 已被占用，请先移走同名文件。";
+"将 Rimva 当前样式应用于 PNG 或 JPEG 图片。" = "将 Rimva 当前样式应用于 PNG 或 JPEG 图片。";
+"默认在原图旁生成 <name>-rimva.png，不覆盖已有文件。" = "默认在原图旁生成 <name>-rimva.png，不覆盖已有文件。";
+"输出文件名须以 .png 结尾。" = "输出文件名须以 .png 结尾。";
+"用法：rimva beautify <image> [-o <output.png>]" = "用法：rimva beautify <image> [-o <output.png>]";
