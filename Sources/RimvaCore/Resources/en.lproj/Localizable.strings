@@ -321,3 +321,10 @@
 "全局快捷键" = "Global shortcuts";
 "无法使用此按键，请换一个。" = "Unsupported key. Choose another.";
 "压缩截图" = "Compress";
+"命令行工具" = "Command-line tool";
+"安装后可运行 rimva beautify image.png" = "Once installed, run rimva beautify image.png";
+"~/.local/bin/rimva 已被占用，请先移走同名文件。" = "Move the existing file at ~/.local/bin/rimva before installing.";
+"将 Rimva 当前样式应用于 PNG 或 JPEG 图片。" = "Apply Rimva’s current style to a PNG or JPEG image.";
+"默认在原图旁生成 <name>-rimva.png，不覆盖已有文件。" = "Saves <name>-rimva.png next to the input by default. Existing files are never overwritten.";
+"输出文件名须以 .png 结尾。" = "The output filename must end in .png.";
+"用法：rimva beautify <image> [-o <output.png>]" = "Usage: rimva beautify <image> [-o <output.png>]";

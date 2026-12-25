@@ -4,6 +4,10 @@ import AppKit
 enum RimvaApplication {
     @MainActor static func main() {
         let application = NSApplication.shared
+        if CommandLine.arguments.dropFirst().first == "--cli" {
+            application.setActivationPolicy(.prohibited)
+            exit(RimvaCLI.run(Array(CommandLine.arguments.dropFirst(2))))
+        }
         let controller = AppController()
         application.delegate = controller
         withExtendedLifetime(controller) { application.run() }

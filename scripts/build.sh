@@ -41,6 +41,7 @@ binary_dir="$(swift build "${build_arguments[@]}" --show-bin-path)"
 mkdir -p "$app_path/Contents/MacOS"
 mkdir -p "$app_path/Contents/Resources"
 cp "$binary_dir/Rimva" "$app_path/Contents/MacOS/Rimva"
+install -m 755 scripts/rimva "$app_path/Contents/Resources/rimva"
 cp -R "$binary_dir/Rimva_RimvaCore.bundle" "$app_path/Contents/Resources/"
 # Xcode's shared icon compiler can retain another project's working directory.
 xcrun actool "$PWD/Sources/AppIcon.icon" --compile "$app_path/Contents/Resources" \
