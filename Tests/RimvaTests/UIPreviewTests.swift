@@ -17,7 +17,9 @@ final class UIPreviewTests: XCTestCase {
         for index in 0..<6 {
             let source = index.isMultiple(of: 2) ? sample
                 : try XCTUnwrap(sample.cropping(to: CGRect(x: 0, y: 0, width: sample.width / 2, height: sample.height)))
-            history.record(source)
+            let named = index == 4 ? output.appendingPathComponent("Rimva — long sample image with an extended name.png") : nil
+            if let named { try ImageExporter.save(source, to: named) }
+            history.record(source, savedFile: named)
         }
         await history.flush()
         let controller = AppController(hotKey: HotKey(registersShortcuts: false), history: history)
@@ -42,7 +44,7 @@ final class UIPreviewTests: XCTestCase {
                            size: CGSize(width: 800, height: 520), to: output.appendingPathComponent("history-compact.png"))
     }
 
-    @MainActor func testCaptureActionPreviews() throws {
+    @MainActor func testCaptureActionPreviews() async throws {
         guard let path = ProcessInfo.processInfo.environment["RIMVA_UI_PREVIEW_DIR"] else {
             throw XCTSkip("Run with RIMVA_UI_PREVIEW_DIR to generate capture controls.")
         }
@@ -63,7 +65,8 @@ final class UIPreviewTests: XCTestCase {
                     let feedback = CaptureFeedback()
                     for (kind, title) in [("copied", L("已复制")), ("saved", L("已保存")),
                                           ("compressed", L("已压缩复制 · %@", "386 KB"))] {
-                        feedback.show(message: title, edit: {})
+                        let savedFile = kind == "saved" ? output.appendingPathComponent("Rimva.png") : nil
+                        feedback.show(message: title, savedFile: savedFile, edit: {})
                         let feedbackView = try XCTUnwrap(NSApp.windows.first { $0.title == title && $0.isVisible }?.contentView)
                         try saveView(feedbackView, to: output.appendingPathComponent("\(kind)-\(theme.rawValue)-\(code)-\(appearance.rawValue).png"))
                         feedback.close()
@@ -73,6 +76,20 @@ final class UIPreviewTests: XCTestCase {
                     let launcherView = try XCTUnwrap(NSApp.windows.first { $0.title == L("截图入口") && $0.isVisible }?.contentView)
                     try saveView(launcherView, to: output.appendingPathComponent("launcher-\(theme.rawValue)-\(code)-\(appearance.rawValue).png"))
                     launcher.close()
+                    let recorder = ScreenRecordingControls(screen: try XCTUnwrap(NSScreen.main),
+                                                           selection: CGRect(x: 100, y: 100, width: 320, height: 160),
+                                                           stop: {}, cancel: {})
+                    recorder.show()
+                    let recordBar = try XCTUnwrap(NSApp.windows.first { $0.title == L("录屏") && $0.isVisible }?.contentView)
+                    for state in ["starting", "recording", "finishing", "export-gif", "export-mp4"] {
+                        if state == "recording" { recorder.startClock() }
+                        if state == "finishing" { recorder.showProgress() }
+                        if state == "export-gif" { recorder.showExport(.gif, progress: 0.64) }
+                        if state == "export-mp4" { recorder.showExport(.mp4, progress: 0) }
+                        try await Task.sleep(for: .milliseconds(40))
+                        try saveView(recordBar, to: output.appendingPathComponent("\(state)-\(theme.rawValue)-\(code)-\(appearance.rawValue).png"))
+                    }
+                    recorder.close()
                     let bounds = NSRect(x: 0, y: 0, width: 900, height: 600)
                     let view = CaptureSelectionView(image: try XCTUnwrap(SampleImage.make()), size: bounds.size, windowRects: [bounds])
                     let content = view.makeContentView()
@@ -91,6 +108,25 @@ final class UIPreviewTests: XCTestCase {
                     view.optionHeld = true
                     content.layoutSubtreeIfNeeded()
                     try saveView(toolbar, to: output.appendingPathComponent("capture-option-\(theme.rawValue)-\(code)-\(appearance.rawValue).png"))
+
+                    let progress = ScrollCaptureProgress()
+                    progress.preview = SampleImage.make()
+                    progress.width = 1440
+                    progress.height = 900
+                    progress.frames = 1
+                    let controls = ScrollCaptureToolbar(progress: progress, compressedShortcut: "⌥⌘↵", automaticScroll: {},
+                                                        finish: {}, edit: {}, cancel: {}, reselect: {})
+                    for (name, phase) in [("scroll", ScrollCaptureProgress.Phase.ready), ("scroll-recover", .overlap)] {
+                        progress.phase = phase
+                        try await snapshot(AnyView(controls), size: CGSize(width: 244, height: 568),
+                                           to: output.appendingPathComponent("\(name)-\(theme.rawValue)-\(code)-\(appearance.rawValue).png"))
+                    }
+                    progress.phase = .appended
+                    progress.automatic = .running
+                    progress.frames = 124
+                    progress.height = 19840
+                    try await snapshot(AnyView(controls), size: CGSize(width: 244, height: 460),
+                                       to: output.appendingPathComponent("auto-scroll-\(theme.rawValue)-\(code)-\(appearance.rawValue).png"))
                 }
             }
         }
@@ -116,7 +152,8 @@ final class UIPreviewTests: XCTestCase {
         } else {
             sample = try XCTUnwrap(SampleImage.make())
         }
-        let style = BackgroundStyle(preset: .irisAbstract, padding: 32, radius: 12, backgroundRadius: 24)
+        var style = BackgroundStyle(preset: .irisAbstract, padding: 32, radius: 12, backgroundRadius: 24)
+        style.setFill(.preset(.moonAbstract), for: .dark)
 
         // A volatile domain in the XCTest process gives singletons fixed fixtures.
         // The running application's preferences and current document are never opened.
@@ -140,6 +177,9 @@ final class UIPreviewTests: XCTestCase {
         defer { defaults.setVolatileDomain(originalArguments, forName: UserDefaults.argumentDomain) }
 
         let preferences = Preferences.shared
+        let previousStyle = preferences.defaultStyle
+        preferences.defaultStyle = style
+        defer { preferences.defaultStyle = previousStyle }
         let hotKey = HotKey(registersShortcuts: false)
         let history = CaptureHistory(directory: output.appendingPathComponent("editor-captures", isDirectory: true))
         let controller = AppController(hotKey: hotKey, history: history)
@@ -152,8 +192,8 @@ final class UIPreviewTests: XCTestCase {
 
         if ProcessInfo.processInfo.environment["RIMVA_UI_PREVIEW_LIVE"] == "1" {
             preferences.theme = try XCTUnwrap(themes.first)
-            preferences.language = .english
-            preferences.appearance = .light
+            preferences.language = .system
+            preferences.appearance = .system
             let fixture = assets.appendingPathComponent("Sample.png")
             try ImageExporter.save(sample, to: fixture)
             controller.session.markSaved(to: fixture)
@@ -174,6 +214,7 @@ final class UIPreviewTests: XCTestCase {
                 preferences.language = language
                 for appearance in [AppAppearance.light, .dark] {
                     preferences.appearance = appearance
+                    controller.session.load(sample)
                     let suffix = "\(theme.rawValue)-\(code)-\(appearance.rawValue)"
                     for (name, size, view) in [
                         ("settings", CGSize(width: 940, height: 1050), AnyView(SettingsView(preferences: preferences, hotKey: hotKey))),
@@ -191,6 +232,25 @@ final class UIPreviewTests: XCTestCase {
                                        to: output.appendingPathComponent("ocr-busy-\(suffix).png"))
                     filenames.append("ocr-busy-\(suffix).png")
                     controller.session.isCopyingText = false
+                    let width = CGFloat(sample.width), height = CGFloat(sample.height)
+                    let arrow = Annotation(kind: .arrow, start: CGPoint(x: width * 0.26, y: height * 0.3575),
+                                           end: CGPoint(x: width * 0.39, y: height * 0.52), colorHex: "#575278", lineWidth: 6)
+                    let number = Annotation(kind: .number, start: CGPoint(x: width * 0.23 - 36, y: height * 0.32 - 36),
+                                            end: CGPoint(x: width * 0.23 + 36, y: height * 0.32 + 36),
+                                            colorHex: "#575278", fontSize: 40)
+                    controller.session.state.annotations = [arrow, number]
+                    controller.session.selectedID = arrow.id
+                    controller.session.colorHex = arrow.colorHex
+                    let edit = AnyView(EditorView(session: controller.session, controller: controller))
+                    let compact = CGSize(width: 800, height: 520)
+                    try await snapshot(edit, size: compact, to: output.appendingPathComponent("annotation-\(suffix).png"))
+                    filenames.append("annotation-\(suffix).png")
+                    controller.session.selectTool(.crop)
+                    controller.session.pendingCrop = CGRect(x: width * 0.12, y: height * 0.10,
+                                                             width: width * 0.76, height: height * 0.8).integral
+                    try await snapshot(edit, size: compact, to: output.appendingPathComponent("crop-\(suffix).png"))
+                    filenames.append("crop-\(suffix).png")
+                    controller.session.load(sample)
                     if TextSelectionOverlay.isSupported {
                         controller.session.selectTool(.selectText)
                         try await snapshot(AnyView(EditorView(session: controller.session, controller: controller)),
@@ -241,7 +301,7 @@ final class UIPreviewTests: XCTestCase {
         let savedURL = try XCTUnwrap(controller.session.savedURL)
         // Local shortcuts only switch this fixture; they never register system-wide keys.
         let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard event.modifierFlags.contains(.command) else { return event }
+            guard event.modifierFlags.contains([.command, .option]) else { return event }
             let key = event.charactersIgnoringModifiers
             let handled = MainActor.assumeIsolated {
                 switch key {
@@ -287,6 +347,48 @@ final class UIPreviewTests: XCTestCase {
             try await runEvents(for: .milliseconds(500))
             XCTAssertEqual(probe.text, L("%@（%@）", L("背景外观"), "B"))
             try saveView(host, to: output.appendingPathComponent("empty-hover-live.png"))
+            controller.session.load(sample)
+            window.setContentSize(CGSize(width: 800, height: 520))
+            let frame = window.frame
+            for (theme, language, appearance) in [(AppTheme.standard, AppLanguage.chinese, AppAppearance.dark),
+                                                  (.rosePine, .english, .light)] {
+                Preferences.shared.theme = theme
+                Preferences.shared.language = language
+                Preferences.shared.appearance = appearance
+                try await runEvents(for: .milliseconds(180))
+                try click(EditorTool.crop.title, in: host, window: window)
+                try await runEvents(for: .milliseconds(140))
+                XCTAssertEqual(controller.session.tool, .crop)
+                XCTAssertEqual(window.frame, frame, "Theme, language and tools must preserve the editor size")
+                let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                                          timestamp: 0, windowNumber: window.windowNumber,
+                                                          context: nil, characters: "\r", charactersIgnoringModifiers: "\r",
+                                                          isARepeat: false, keyCode: UInt16(kVK_Return)))
+                window.sendEvent(enter)
+                XCTAssertEqual(controller.session.tool, .select)
+                try await runEvents(for: .milliseconds(100))
+                try saveView(try XCTUnwrap(host.superview), to: output.appendingPathComponent("resized-\(theme.rawValue).png"))
+            }
+            let session = controller.session
+            let missing = output.appendingPathComponent("missing-\(UUID().uuidString).png")
+            session.changeStyle { $0 = BackgroundStyle(source: .image, lightImagePath: missing.path) }
+            try await runEvents(for: .milliseconds(200))
+            XCTAssertTrue(session.renderError?.contains(missing.lastPathComponent) == true)
+            XCTAssertFalse(session.canEditImage)
+            try saveView(host, to: output.appendingPathComponent("missing-background.png"))
+            try click(L("隐藏当前图片的背景"), in: host, window: window)
+            try await runEvents(for: .milliseconds(150))
+            XCTAssertTrue(session.backgroundHidden)
+            XCTAssertNil(session.renderError)
+            XCTAssertTrue(session.canEditImage)
+            XCTAssertEqual(session.style.lightImagePath, missing.path)
+            session.undo()
+            try await runEvents(for: .milliseconds(150))
+            XCTAssertNotNil(session.renderError)
+            session.undo()
+            try await runEvents(for: .milliseconds(150))
+            XCTAssertNil(session.renderError)
+            XCTAssertTrue(session.image === sample)
             return
         }
         // This fixture window has no document-close delegate, so editing and closing

@@ -28,6 +28,7 @@ final class ScrollingCaptureSession {
     private var finishTask: Task<Void, Never>?
     private var recoveryTask: Task<Void, Never>?
     private var motionTask: Task<Void, Never>?
+    private var automaticTask: Task<Void, Never>?
     private var mouseMonitors: [Any] = []
     private var border: NSPanel?
     private var toolbar: NSPanel?
@@ -99,6 +100,13 @@ final class ScrollingCaptureSession {
                     try await self.stopStream()?.value
                     return
                 }
+                if self.progress.frames == 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                        guard let self, self.running, self.progress.frames == 0 else { return }
+                        self.stop()
+                        self.onError?(ScrollCaptureFailure.noFrames)
+                    }
+                }
             } catch is CancellationError {
                 // A start completion can observe cancellation after stop() deferred its cleanup.
                 _ = self.stopStream()
@@ -117,6 +125,7 @@ final class ScrollingCaptureSession {
         finishTask?.cancel()
         recoveryTask?.cancel()
         motionTask?.cancel()
+        stopAutomatic()
         captureTask = nil
         finishTask = nil
         recoveryTask = nil
@@ -173,6 +182,7 @@ final class ScrollingCaptureSession {
                 do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
                 guard let self, self.running, self.progress.phase == .matching else { return }
                 self.progress.phase = .overlap
+                self.stopAutomatic()
                 self.recoveryTask = nil
             }
         case .limitReached:
@@ -180,11 +190,12 @@ final class ScrollingCaptureSession {
             recoveryTask = nil
             progress.phase = .limit
             progress.atLimit = true
+            stopAutomatic()
         }
     }
 
     private func observeScrolling() {
-        let events: NSEvent.EventTypeMask = [.scrollWheel, .leftMouseDragged, .keyDown]
+        let events: NSEvent.EventTypeMask = [.scrollWheel, .leftMouseDown, .rightMouseDown, .leftMouseDragged, .keyDown]
         if let monitor = NSEvent.addLocalMonitorForEvents(matching: events, handler: { [weak self] event in
             self?.markScrolling(event)
             return event
@@ -195,6 +206,9 @@ final class ScrollingCaptureSession {
     }
 
     private func markScrolling(_ event: NSEvent) {
+        if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == AutomaticScroll.eventTag { return }
+        if automaticTask != nil, toolbar?.frame.contains(NSEvent.mouseLocation) != true { stopAutomatic() }
+        if event.type == .leftMouseDown || event.type == .rightMouseDown { return }
         let navigationKey = event.type == .keyDown && [49, 116, 121, 123, 124, 125, 126].contains(event.keyCode)
         guard event.type != .keyDown || navigationKey else { return }
         let global = region.offsetBy(dx: screen.frame.minX, dy: screen.frame.minY)
@@ -202,6 +216,7 @@ final class ScrollingCaptureSession {
         let draggingOnScreen = event.type == .leftMouseDragged && screen.frame.contains(NSEvent.mouseLocation)
         guard running, !progress.busy,
               navigationKey || draggingOnScreen || global.contains(NSEvent.mouseLocation) else { return }
+        if progress.automatic != .off { stopAutomatic() }
         buffer?.beginScrolling()
         progress.isScrolling = true
         motionTask?.cancel()
@@ -211,9 +226,65 @@ final class ScrollingCaptureSession {
         }
     }
 
+    private func stopAutomatic(_ state: ScrollCaptureProgress.Automatic = .off) {
+        automaticTask?.cancel()
+        automaticTask = nil
+        progress.automatic = state
+    }
+
+    private func toggleAutomatic() {
+        if automaticTask != nil { stopAutomatic(); return }
+        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid(),
+              let border, let primaryTop = NSScreen.screens.first?.frame.maxY else {
+            stopAutomatic(.unavailable)
+            return
+        }
+        let outline = CGWindowID(border.windowNumber)
+        let area = region.offsetBy(dx: screen.frame.minX, dy: screen.frame.minY)
+        progress.automatic = .waiting
+        automaticTask = Task { [weak self] in
+            var target: AutomaticScroll.Target?
+            var pace = AutomaticScroll()
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
+                guard let self, self.running, !self.progress.busy else { return }
+                guard app.isActive, !app.isTerminated else { self.stopAutomatic(.unavailable); return }
+                let mouse = NSEvent.mouseLocation
+                guard area.contains(mouse), self.toolbar?.frame.contains(mouse) != true else {
+                    if self.progress.automatic != .waiting { self.progress.automatic = .waiting }
+                    continue
+                }
+                if self.progress.automatic == .waiting { self.progress.automatic = .running }
+                switch pace.next(height: self.progress.height, matching: self.progress.phase == .matching,
+                                 now: ProcessInfo.processInfo.systemUptime) {
+                case .wait: continue
+                case .stop: self.stopAutomatic(.stationary); return
+                case .advance: break
+                }
+                let point = CGPoint(x: mouse.x, y: primaryTop - mouse.y)
+                guard CGPreflightPostEventAccess(), NSEvent.pressedMouseButtons == 0,
+                      NSEvent.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
+                      let current = AutomaticScroll.Target.at(point, excluding: outline),
+                      current.process == app.processIdentifier, target == nil || current == target,
+                      let wheel = AutomaticScroll.wheelEvent(at: point, regionHeight: area.height, process: current.process),
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == current.process,
+                      NSEvent.mouseLocation == mouse else {
+                    self.stopAutomatic(.unavailable)
+                    return
+                }
+                target = current
+                self.buffer?.beginScrolling()
+                // Session routing resolves the NSScrollView under the cursor. A
+                // process-only event can arrive without a destination window.
+                wheel.post(tap: .cgSessionEventTap)
+            }
+        }
+    }
+
     private func finish(_ action: CaptureAction) {
         guard running, !progress.busy, progress.frames > 0, let buffer else { return }
         progress.busy = true
+        stopAutomatic()
         finishTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -273,6 +344,7 @@ final class ScrollingCaptureSession {
         panel.appearance = Preferences.shared.appearance.native
         panel.title = L("长截屏")
         panel.contentView = NSHostingView(rootView: ScrollCaptureToolbar(progress: progress, compressedShortcut: copyKeys[.copyCompressed]?.label,
+            automaticScroll: CGPreflightPostEventAccess() ? { [weak self] in self?.toggleAutomatic() } : nil,
             finish: { [weak self] in self?.finish(NSEvent.modifierFlags.contains(.option) ? .compressed : .capture) },
             edit: { [weak self] in self?.finish(.edit) },
             cancel: { [weak self] in self?.onCancel?() }, reselect: { [weak self] in self?.onReselect?() })
@@ -395,8 +467,7 @@ final class ScrollCaptureBuffer: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private func publish() {
         guard let stitcher else { return }
         do {
-            // Fit the actual sidebar at Retina scale instead of building a 2400px-tall thumbnail.
-            let preview = previewDirty ? try stitcher.preview(maximumWidth: 220, maximumHeight: 760) : nil
+            let preview = previewDirty ? try stitcher.preview(maximumWidth: 440, maximumHeight: 760) : nil
             previewDirty = false
             lastPublish = ProcessInfo.processInfo.systemUptime
             onUpdate(ScrollCaptureUpdate(result: latestResult, width: stitcher.width, height: stitcher.height,
@@ -421,8 +492,11 @@ final class ScrollCaptureBuffer: NSObject, SCStreamOutput, SCStreamDelegate, @un
 }
 
 @MainActor
-private final class ScrollCaptureProgress: ObservableObject {
+final class ScrollCaptureProgress: ObservableObject {
     enum Phase { case ready, appended, matching, overlap, limit }
+    enum Automatic { case off, waiting, running, stationary, unavailable }
+    @Published var automatic = Automatic.off
+    var isAutomatic: Bool { automatic == .waiting || automatic == .running }
     @Published var phase = Phase.ready
     @Published var width = 0
     @Published var height = 0
@@ -434,9 +508,10 @@ private final class ScrollCaptureProgress: ObservableObject {
     @Published var preview: CGImage?
 }
 
-private struct ScrollCaptureToolbar: View {
+struct ScrollCaptureToolbar: View {
     @ObservedObject var progress: ScrollCaptureProgress
     let compressedShortcut: String?
+    var automaticScroll: (() -> Void)?
     var finish: () -> Void
     var edit: () -> Void
     var cancel: () -> Void
@@ -448,14 +523,22 @@ private struct ScrollCaptureToolbar: View {
             HStack {
                 Text(L("完整预览")).font(.system(size: 12, weight: .medium))
                 Spacer()
-                Text(L("已拼接 %d 段", progress.frames)).font(.system(size: 11))
-                    .foregroundStyle(Color(nsColor: preferences.palette.secondary))
+                Button { automaticScroll?() } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: progress.isAutomatic ? "pause.fill" : "arrow.down")
+                        Text(progress.isAutomatic ? L("暂停") : L("自动滚动")).lineLimit(1)
+                    }.frame(width: 88)
+                }
+                .buttonStyle(ThemedActionStyle())
+                .disabled(automaticScroll == nil || progress.busy || progress.frames == 0 || progress.atLimit ||
+                          (!progress.isAutomatic && [.overlap, .matching].contains(progress.phase)))
+                .help(automaticScroll == nil ? L("自动滚动需要辅助功能权限。") : L("将指针移到选区内开始，移出即暂停。"))
             }
             GeometryReader { geometry in
                 ZStack {
                     Color(nsColor: preferences.palette.canvas)
                     if let preview = progress.preview {
-                        Image(decorative: preview, scale: 1).resizable().aspectRatio(contentMode: .fit)
+                        Image(decorative: preview, scale: 1).resizable().interpolation(.high).aspectRatio(contentMode: .fit)
                             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
                     } else {
                         ProgressView().controlSize(.small)
@@ -472,11 +555,15 @@ private struct ScrollCaptureToolbar: View {
                 .foregroundStyle(Color(nsColor: progress.phase == .overlap ? preferences.palette.warning : preferences.palette.text))
                 Text(detail).font(.system(size: 11)).lineLimit(3)
                     .foregroundStyle(Color(nsColor: preferences.palette.secondary))
-                Text("\(progress.width) × \(progress.height) px")
+                HStack {
+                    Text(verbatim: "\(progress.width) × \(progress.height) px")
+                    Spacer(minLength: 4)
+                    Text(L("已拼接 %d 段", progress.frames))
+                }
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(Color(nsColor: preferences.palette.secondary))
             }
-            .frame(maxWidth: .infinity, minHeight: 66, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 68, alignment: .topLeading)
             HStack(spacing: 8) {
                 action(L("重新框选"), action: reselect).disabled(progress.busy)
                 action(L("取消"), action: cancel).help("Esc")
@@ -507,6 +594,9 @@ private struct ScrollCaptureToolbar: View {
     private var statusIcon: String {
         if progress.busy { return "hourglass" }
         if progress.phase == .overlap { return "exclamationmark.triangle" }
+        if progress.automatic == .waiting { return "cursorarrow" }
+        if progress.automatic == .unavailable { return "pause.circle" }
+        if progress.automatic == .running { return "arrow.down" }
         if progress.isScrolling || progress.phase == .matching { return "arrow.down" }
         return progress.frames > 1 ? "checkmark.circle" : "arrow.down"
     }
@@ -517,8 +607,15 @@ private struct ScrollCaptureToolbar: View {
         switch progress.phase {
         case .overlap: return L("未接上新内容")
         case .limit: return L("已达到长度上限")
-        case .matching: return L("正在定位拼接位置…")
+        case .matching where !progress.isAutomatic: return L("正在定位拼接位置…")
         default:
+            switch progress.automatic {
+            case .waiting: return L("等待指针移入选区")
+            case .running: return L("正在自动滚动…")
+            case .stationary: return L("没有新内容，已停止")
+            case .unavailable: return L("自动滚动已暂停")
+            case .off: break
+            }
             if progress.isScrolling { return L("正在滚动并拼接…") }
             return progress.frames > 1 ? L("已拼接，可继续滚动") : L("向下滚动开始拼接")
         }
@@ -530,6 +627,10 @@ private struct ScrollCaptureToolbar: View {
         case .overlap: return L("向上回滚少许以接回内容，或重新框选正文。")
         case .limit: return L("完成后可继续截取下一段。")
         default:
+            if progress.automatic == .waiting || progress.automatic == .running {
+                return L("将指针移到选区内开始，移出即暂停。")
+            }
+            if progress.automatic == .unavailable { return L("请确认选区位于前台窗口，或手动滚动。") }
             if progress.frames < 2 { return L("已截取首屏，滚动后将在这里显示完整长图。") }
             return L("最近新增 %d px", progress.lastAdded)
         }
@@ -553,6 +654,11 @@ private final class ScrollCaptureBorder: NSView {
 }
 
 private enum ScrollCaptureFailure: LocalizedError {
-    case displayUnavailable
-    var errorDescription: String? { L("显示器已断开，请重新开始长截屏。") }
+    case displayUnavailable, noFrames
+    var errorDescription: String? {
+        switch self {
+        case .displayUnavailable: L("显示器已断开，请重新开始长截屏。")
+        case .noFrames: L("未收到长截屏画面，请重试。")
+        }
+    }
 }

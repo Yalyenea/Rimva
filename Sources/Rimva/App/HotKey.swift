@@ -78,6 +78,22 @@ private struct CaptureKeyFailure: LocalizedError {
     var errorDescription: String? { L("无法启用截图快捷键（错误 %d）。", status) }
 }
 
+enum CanvasCommand {
+    case zoomIn, zoomOut, fit, actualSize, duplicate
+
+    init?(keyCode: Int, modifiers: NSEvent.ModifierFlags) {
+        guard modifiers == .command || modifiers == [.command, .shift] else { return nil }
+        switch keyCode {
+        case kVK_ANSI_Equal, kVK_ANSI_KeypadPlus: self = .zoomIn
+        case kVK_ANSI_Minus, kVK_ANSI_KeypadMinus: self = .zoomOut
+        case kVK_ANSI_0 where modifiers == .command: self = .fit
+        case kVK_ANSI_1 where modifiers == .command: self = .actualSize
+        case kVK_ANSI_D where modifiers == .command: self = .duplicate
+        default: return nil
+        }
+    }
+}
+
 struct KeyCombination: Codable, Equatable {
     var keyCode: UInt32
     var modifiers: UInt32
@@ -123,7 +139,10 @@ struct KeyCombination: Codable, Equatable {
                               label: used.map(\.2).joined() + keyLabel)
     }
 
-    var conflictsWithEditor: Bool {
+    func conflictsWithEditor(restoring: Bool) -> Bool {
+        // Existing menu bindings take precedence over the new canvas commands.
+        // Avoid assigning those combinations when recording a new shortcut.
+        if !restoring && CanvasCommand(keyCode: Int(keyCode), modifiers: menuModifiers) != nil { return true }
         switch menuModifiers {
         case .command: return [",", "q", "o", "s", "w", "z", "x", "c", "v", "a"].contains(menuKey)
         case [.command, .shift]: return ["s", "z"].contains(menuKey)
@@ -141,6 +160,7 @@ enum ShortcutAction: UInt32, CaseIterable, Identifiable {
 
     static let globalActions: [ShortcutAction] = [.launcher, .area, .window, .fullScreen, .scrolling, .recording]
     static let copyActions: [ShortcutAction] = [.copyImage, .copyCompressed, .copyText]
+    static let launcherKey = KeyCombination(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(controlKey | optionKey), label: "⌃⌥S")
     static let allCases = globalActions + copyActions
     static let defaultCopyKeys = copyActions.reduce(into: [ShortcutAction: KeyCombination]()) {
         $0[$1] = $1.defaultKey
@@ -237,7 +257,7 @@ final class HotKey: ObservableObject {
         for action in ShortcutAction.allCases {
             if let data = storage.data(forKey: action.storageKey) {
                 if let key = try? JSONDecoder().decode(KeyCombination?.self, from: data) {
-                    set(key, for: action)
+                    set(key, for: action, restoring: true)
                 }
             } else if let key = action.defaultKey {
                 set(key, for: action)
@@ -249,7 +269,7 @@ final class HotKey: ObservableObject {
             // Remember first use even when registration fails or the user later clears it.
             storage.set(true, forKey: initializationKey)
             if storage.data(forKey: ShortcutAction.launcher.storageKey) == nil {
-                set(KeyCombination(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(controlKey | optionKey), label: "⌃⌥S"), for: .launcher)
+                set(ShortcutAction.launcherKey, for: .launcher)
                 if let errorKey { restoredError = (errorKey, .launcher) }
             }
         }
@@ -265,7 +285,7 @@ final class HotKey: ObservableObject {
 
     func combination(for action: ShortcutAction) -> KeyCombination? { combinations[action] }
 
-    func set(_ next: KeyCombination?, for action: ShortcutAction) {
+    func set(_ next: KeyCombination?, for action: ShortcutAction, restoring: Bool = false) {
         if next == combinations[action] { reportError(nil); return }
         var newReference: EventHotKeyRef?
         if let next {
@@ -276,7 +296,7 @@ final class HotKey: ObservableObject {
                 reportError("无法使用此按键，请换一个。", for: action)
                 return
             }
-            if action.isCopyAction && next.conflictsWithEditor {
+            if action.isCopyAction && next.conflictsWithEditor(restoring: restoring) {
                 reportError("该快捷键与编辑器操作冲突，请换一个。", for: action)
                 return
             }
@@ -408,11 +428,19 @@ final class RecorderButton: NSButton {
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil { stopRecording() }
+        if let window {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+            stopRecording()
+        }
+        if let newWindow {
+            NotificationCenter.default.addObserver(self, selector: #selector(stopRecording),
+                                                   name: NSWindow.didResignKeyNotification, object: newWindow)
+        }
         super.viewWillMove(toWindow: newWindow)
     }
 
-    private func stopRecording() {
+    @objc private func stopRecording() {
+        guard recording else { return }
         recording = false
         if hotKey?.recordingAction == shortcutAction {
             hotKey?.recordingAction = nil

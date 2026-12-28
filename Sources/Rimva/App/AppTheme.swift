@@ -36,35 +36,53 @@ enum AppTheme: String, CaseIterable, Identifiable {
         switch (self, dark) {
         // Rosé Pine Dawn: cream surfaces, warm gray selection, and gray-violet accents.
         case (.rosePine, false):
-            ThemePalette(hex: [0xFEFAF1, 0xFFF5EC, 0xF7F0EA, 0xF7F0EA, 0x575278, 0x797593, 0xCDC1CB, 0xEA9D34, 0xB4637A],
+            ThemePalette(hex: [0xFEFAF1, 0xFFF5EC, 0xF7F0EA, 0xF7F0EA, 0x575278, 0x6A6583, 0xCDC1CB, 0x925B20, 0x9E4D65],
                          accent: rgb(0x575278), accentText: rgb(0x575278), onAccent: rgb(0xFEFAF1),
                          selection: rgb(0xEEE8E3), secondaryAccent: rgb(0x575278))
         // Rosé Pine Moon: muted gray-violet fills with pale text on selected surfaces.
         case (.rosePine, true):
-            ThemePalette(hex: [0x232136, 0x2A273F, 0x2A273F, 0x393552, 0xE0DEF4, 0x908CAA, 0x56526E, 0xF6C177, 0xEB6F92],
+            ThemePalette(hex: [0x232136, 0x2A273F, 0x2A273F, 0x393552, 0xE0DEF4, 0xA49FBD, 0x56526E, 0xF6C177, 0xF58DA6],
                          accent: rgb(0x908CAA), accentText: rgb(0xE0DEF4), onAccent: rgb(0x232136),
                          selection: rgb(0x393552), secondaryAccent: rgb(0x908CAA))
         // Neutral grays leave the macOS accent as the only hue.
         case (.standard, false):
-            standard(hex: [0xF5F5F6, 0xF5F5F6, 0xFCFCFC, 0xE8E8EA, 0x1F1F21, 0x6E6E73, 0xD8D8DB, 0xB26A00, 0xC93C37])
+            standard(hex: [0xF5F5F6, 0xF5F5F6, 0xFCFCFC, 0xE8E8EA, 0x1F1F21, 0x636366, 0xD8D8DB, 0x945800, 0xAF332F])
         case (.standard, true):
-            standard(hex: [0x1E1E20, 0x1E1E20, 0x262628, 0x2F2F32, 0xE8E8EA, 0x9A9A9F, 0x3A3A3D, 0xE0A84A, 0xE5706B])
+            standard(hex: [0x1E1E20, 0x1E1E20, 0x262628, 0x2F2F32, 0xE8E8EA, 0x9A9A9F, 0x3A3A3D, 0xE0A84A, 0xEB817A])
         }
     }
 
     private func standard(hex values: [UInt32]) -> ThemePalette {
-        let accent = NSColor.controlAccentColor
-        // Read at draw time, so selection follows a system accent change.
-        return ThemePalette(hex: values, accent: accent, accentText: accent, onAccent: .white,
-                            selection: rgb(values[0]).blended(withFraction: 0.15, of: accent)!, secondaryAccent: accent)
+        let accent = NSColor.controlAccentColor.usingColorSpace(.sRGB)!
+        let selection = rgb(values[0]).blended(withFraction: 0.15, of: accent)!
+        // System accents can include yellow and graphite. Tint text independently
+        // of filled controls so both remain readable on the selected surface.
+        let luminance = selection.relativeLuminance
+        let text = rgb(values[4])
+        var label = accent
+        for fraction: CGFloat in [0.2, 0.4, 0.6, 0.8, 1] {
+            let value = label.relativeLuminance
+            if (max(luminance, value) + 0.05) / (min(luminance, value) + 0.05) >= 4.5 { break }
+            label = accent.blended(withFraction: fraction, of: text)!
+        }
+        return ThemePalette(hex: values, accent: accent, accentText: label, onAccent: accent.contrastingText,
+                            selection: selection, secondaryAccent: label)
     }
 
     var dynamicPalette: ThemePalette {
-        // Native views resolve these colors against their own appearance when
-        // drawing, so a system day/night change never leaves a captured palette.
+        // Resolve the system accent and contrast once per appearance, rather
+        // than rebuilding a full palette for every native control draw.
+        func resolved(dark: Bool) -> ThemePalette {
+            var colors: ThemePalette!
+            let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
+            appearance.performAsCurrentDrawingAppearance { colors = palette(dark: dark) }
+            return colors
+        }
+        let light = resolved(dark: false), dark = resolved(dark: true)
         func color(_ keyPath: KeyPath<ThemePalette, NSColor>) -> NSColor {
             NSColor(name: nil) { appearance in
-                palette(dark: appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)[keyPath: keyPath]
+                let colors = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+                return colors[keyPath: keyPath]
             }
         }
         return ThemePalette(

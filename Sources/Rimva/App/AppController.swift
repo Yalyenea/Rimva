@@ -19,7 +19,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     private let captureTransition = CaptureTransition()
     private var latestCapture: CaptureHistory.Entry?
     private var historyImageTask: Task<Void, Never>?
-    private var historyCopyTask: Task<Void, Never>?
+    private var imageCopyTask: Task<Void, Never>?
     private var historyLoadTask: Task<Void, Never>?
     private var idleMemoryTask: Task<Void, Never>?
     private var captureOutputTask: Task<Void, Never>?
@@ -100,7 +100,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             guard let self else { return }
             self.restoreCaptureContext()
             switch result {
-            case .success(.some): self.captureFeedback.show(message: L("已保存"))
+            case .success(.some(let url)): self.captureFeedback.show(message: L("已保存"), savedFile: url)
             case .success(.none): break
             case .failure(let error): self.showError(error)
             }
@@ -108,10 +108,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         capture.onCancel = { [weak self] in self?.restoreCaptureContext(restoresFocus: NSApp.isActive) }
         capture.onCopyText = { [weak self] image in
             guard let self else { throw CancellationError() }
-            self.cancelTextCopy()
-            self.historyCopyTask?.cancel()
-            self.clipboardRevision &+= 1
-            let version = self.clipboardRevision
+            let version = self.beginClipboardWrite()
             let boardVersion = NSPasteboard.general.changeCount
             let text = try await TextRecognition.recognize(image)
             try Task.checkCancellation()
@@ -153,10 +150,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
         let arguments = ProcessInfo.processInfo.arguments
         if arguments.contains("--demo"), let image = SampleImage.make() { session.load(image) }
-        if let index = arguments.firstIndex(of: "--image"), arguments.indices.contains(index + 1) { importImage(URL(fileURLWithPath: arguments[index + 1])) }
         // Login items receive an open-application event with the login launch marker.
         // Manual launches remain a way back into settings when the menu icon is hidden.
         if !Self.isLoginLaunch(NSAppleEventManager.shared().currentAppleEvent) { showEditor() }
+        if let index = arguments.firstIndex(of: "--image"), arguments.indices.contains(index + 1) {
+            importImage(URL(fileURLWithPath: arguments[index + 1]))
+        }
     }
 
     static func isLoginLaunch(_ event: NSAppleEventDescriptor?) -> Bool {
@@ -166,8 +165,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     func finishCapture(_ image: CGImage, action: CaptureAction = .capture, windowBounds: CGRect? = nil,
                        expectedRevision: UInt64? = nil, sourceFrame: CGRect? = nil) {
-        historyImageTask?.cancel()
-        historyCopyTask?.cancel()
+        cancelImageLoad()
         let revision = expectedRevision ?? captureRevision ?? session.revision
         let style = preferences.defaultStyle
         let appearance = preferences.renderAppearance
@@ -175,8 +173,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let compress = action == .compressed || (copy && action != .original && preferences.compressAutomaticCopy)
         let quality = compress ? preferences.copyQuality : nil
         let boardVersion = NSPasteboard.general.changeCount
-        clipboardRevision &+= 1
-        let clipboardVersion = clipboardRevision
+        let clipboardVersion = beginClipboardWrite()
         let save = preferences.automaticSave
         let folder = preferences.saveFolder
         let open = action == .edit || preferences.opensEditorAfterCapture
@@ -195,7 +192,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         await captureOutputTask?.value
         _ = await saveTask?.value
         await historyImageTask?.value
-        await historyCopyTask?.value
+        await imageCopyTask?.value
         await textCopyTask?.value
     }
 
@@ -209,12 +206,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         var clipboardImage: ClipboardImage?
         var savedFile: URL?
         var saveData: Data?
-        if copy || save {
+        @Sendable func renderCapture() throws -> CGImage {
+            try ImageRenderer.render(image: image, state: EditState(windowBounds: windowBounds),
+                                     style: style, appearance: appearance)
+        }
+        if copy {
             do {
                 let (png, result) = try await Task.detached(priority: .userInitiated) {
                     try autoreleasepool {
-                        let rendered = try ImageRenderer.render(image: image, state: EditState(windowBounds: windowBounds),
-                                                                style: style, appearance: appearance)
+                        let rendered = try renderCapture()
                         let png = try ImageExporter.png(rendered)
                         // Keep the full PNG available for saving even if compression fails.
                         let result = Result { try ClipboardImage.make(rendered, quality: quality, originalPNG: png) }
@@ -222,17 +222,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                     }
                 }.value
                 if save { saveData = png }
-                if copy { clipboardImage = try result.get() }
+                clipboardImage = try result.get()
             } catch { outputError = error }
         }
-        if let saveData {
+        if save, !copy || saveData != nil {
             do {
-                let url = try await Task.detached(priority: .userInitiated) {
-                    try ImageExporter.saveAutomatically(png: saveData, in: folder)
+                let url = try await Task.detached(priority: .userInitiated) { [saveData] in
+                    if let saveData { return try ImageExporter.saveAutomatically(png: saveData, in: folder) }
+                    return try autoreleasepool { try ImageExporter.saveAutomatically(renderCapture(), in: folder) }
                 }.value
                 preferences.lastSavedURL = url
                 savedFile = url
-                session.notify(L("已自动保存 %@", url.lastPathComponent))
             } catch { outputError = error }
         }
         let entry = history.record(image, savedFile: savedFile, windowBounds: windowBounds)
@@ -256,7 +256,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         if !replacesDocument {
             clearCaptureContext()
             if let outputError { showError(outputError) }
-        } else if open || outputError != nil || (!copy && !save) {
+        } else if open || outputError != nil || (copyMessage == nil && savedFile == nil) {
             session.load(image, windowBounds: windowBounds)
             session.style = style
             session.captureID = entry.id
@@ -265,7 +265,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             clearCaptureContext()
             showEditor()
             if let outputError { showError(outputError) }
-            else if let sourceFrame { animateCapture(image, from: sourceFrame, windowBounds: windowBounds) }
+            else {
+                if copy && copyMessage == nil { session.notify(L("剪贴板已更改，未覆盖新内容。")) }
+                if let sourceFrame { animateCapture(image, from: sourceFrame, windowBounds: windowBounds) }
+            }
         } else {
             // A completed quick capture must not prompt to save again on the next capture.
             session.releaseImage()
@@ -284,8 +287,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             clearCaptureContext()
         }
         if copyMessage != nil || savedFile != nil || !replacesDocument {
-            captureFeedback.show(message: copyMessage ?? L("已保存")) { [weak self] in
-                self?.editCapture(entry)
+            let message = copyMessage ?? (savedFile == nil ? L("已加入截图记录") : L("已保存"))
+            captureFeedback.show(message: message, savedFile: savedFile) { [weak self] in
+                self?.openCapture(entry, fromHistory: false)
             }
         }
     }
@@ -299,7 +303,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     func showEditor() {
         idleMemoryTask?.cancel()
-        historyImageTask?.cancel()
         captureLauncher.close()
         captureFeedback.close()
         if editorWindow == nil {
@@ -324,7 +327,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         editorWindow?.makeFirstResponder(nil)
         alignEditorWindowControls()
         DispatchQueue.main.async { [weak self] in self?.alignEditorWindowControls() }
-        if session.image == nil, !session.historyShown, let latestCapture {
+        if session.image == nil, !session.historyShown, historyImageTask == nil, let latestCapture {
             restoreCapture(latestCapture)
         }
     }
@@ -400,6 +403,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         if let editorSession {
             let editor = EditorWindow(contentRect: frame, styleMask: mask, backing: .buffered, defer: false)
             editor.session = editorSession
+            editor.closeHistory = { [weak self] in self?.setHistoryShown(false) }
             window = editor
         } else {
             window = NSWindow(contentRect: frame, styleMask: mask, backing: .buffered, defer: false)
@@ -422,7 +426,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         if window === editorWindow {
             captureTransition.cancel()
             cancelTextCopy()
-            historyImageTask?.cancel()
+            cancelImageLoad()
+            historyLoadTask?.cancel()
             session.releaseImage()
         } else if window === settingsWindow { session.endInteraction() }
         else { return }
@@ -483,9 +488,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         captureLauncher.close()
         cancelTextCopy()
         capture.cancel()
-        historyImageTask?.cancel()
+        cancelImageLoad()
         Task {
             await captureOutputTask?.value
+            await imageCopyTask?.value
             _ = await saveTask?.value
             guard await confirmDiscard() else { sender.reply(toApplicationShouldTerminate: false); return }
             let discardsFailedCaptures: Bool
@@ -508,6 +514,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     private func confirmDiscard() async -> Bool {
         _ = await saveTask?.value
+        guard !Task.isCancelled else { return false }
         editorWindow?.makeFirstResponder(nil)
         guard session.hasUnsavedChanges else { return true }
         // An unchanged capture already has an original in history; only its edits need saving.
@@ -589,24 +596,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         } catch { showError(error) }
     }
 
-    private func editCapture(_ entry: CaptureHistory.Entry) {
-        // A delayed feedback action must preserve any document opened since the capture.
-        if session.captureID == entry.id, session.image != nil { showEditor(); return }
-        Task {
-            guard await confirmDiscard() else { return }
-            session.releaseImage()
-            showEditor()
-            restoreCapture(entry)
+    private func cancelImageLoad() {
+        historyImageTask?.cancel()
+        historyImageTask = nil
+    }
+
+    private func beginImageLoad(_ operation: @escaping @MainActor () async -> Void) {
+        cancelImageLoad()
+        historyImageTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            await operation()
+            if !Task.isCancelled { self?.historyImageTask = nil }
         }
     }
 
     private func restoreCapture(_ entry: CaptureHistory.Entry) {
-        historyImageTask?.cancel()
-        historyImageTask = Task { [weak self] in
+        beginImageLoad { [weak self] in
             guard let self else { return }
             do {
-                // A newer editor action can cancel this task before it ever starts decoding.
-                try Task.checkCancellation()
                 let image = try await self.history.image(for: entry)
                 try Task.checkCancellation()
                 guard self.session.image == nil, !self.session.historyShown,
@@ -622,13 +629,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     func openCapture(_ entry: CaptureHistory.Entry) {
-        historyImageTask?.cancel()
+        openCapture(entry, fromHistory: true)
+    }
+
+    private func openCapture(_ entry: CaptureHistory.Entry, fromHistory: Bool) {
         if session.captureID == entry.id, session.image != nil {
+            cancelImageLoad()
             session.historyShown = false
             showEditor()
             return
         }
-        historyImageTask = Task { [weak self] in
+        beginImageLoad { [weak self] in
             guard let self else { return }
             guard await self.confirmDiscard(), !Task.isCancelled else { return }
             let revision = self.session.revision
@@ -636,20 +647,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
                 let image = try await self.history.image(for: entry)
                 try Task.checkCancellation()
                 // Returning to the current document abandons a pending history selection.
-                guard self.session.historyShown, self.session.revision == revision else { return }
+                guard !fromHistory || self.session.historyShown, self.session.revision == revision else { return }
                 self.session.load(image, windowBounds: entry.windowBounds)
                 self.session.captureID = entry.id
                 self.showEditor()
             } catch is CancellationError {
-            } catch { self.showError(error) }
+            } catch { if !Task.isCancelled { self.showError(error) } }
         }
     }
 
     func setHistoryShown(_ shown: Bool) {
-        historyImageTask?.cancel()
+        cancelImageLoad()
         session.backgroundShown = false
         session.historyShown = shown
         if shown { refreshCaptureHistory() }
+        else { historyLoadTask?.cancel() }
     }
 
     func refreshCaptureHistory() { loadCaptureHistory(from: preferences.saveFolder) }
@@ -667,28 +679,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
     }
 
-    func copyCapture(_ entry: CaptureHistory.Entry, compressed: Bool = false) {
-        let quality = compressed ? preferences.copyQuality : nil
+    private func beginClipboardWrite() -> UInt64 {
         cancelTextCopy()
+        imageCopyTask?.cancel()
+        session.copyingImage = nil
         clipboardRevision &+= 1
-        let version = clipboardRevision
-        let boardVersion = NSPasteboard.general.changeCount
-        historyCopyTask?.cancel()
-        historyCopyTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let image = try await self.history.image(for: entry)
-                try Task.checkCancellation()
-                let output = try await Task.detached(priority: .userInitiated) {
-                    try ClipboardImage.make(image, quality: quality)
-                }.value
-                let source = await self.history.originalFileURL(for: entry)
-                try Task.checkCancellation()
-                guard self.clipboardRevision == version,
-                      try ImageExporter.copy(output, fileURL: source, ifUnchangedSince: boardVersion) else { return }
-                self.session.notify(compressed ? output.message() : L("已复制"))
-            } catch is CancellationError {
-            } catch { self.showError(error) }
+        return clipboardRevision
+    }
+
+    func copyCapture(_ entry: CaptureHistory.Entry, compressed: Bool = false) {
+        copyImage(to: .history(entry.id), compressed: compressed) { [history] in
+            let image = try await history.image(for: entry)
+            return (image, await history.originalFileURL(for: entry))
         }
     }
 
@@ -702,19 +704,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     func importImage(_ url: URL) {
-        loadImportedImage { try ImageExporter.read(url) }
+        loadImportedImage { .file(url) }
     }
 
-    private func loadImportedImage(_ decode: @escaping @Sendable () throws -> CGImage) {
-        historyImageTask?.cancel()
-        historyImageTask = Task {
+    func importDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first,
+              let type = ImageInput.dropTypes.first(where: { provider.hasItemConformingToTypeIdentifier($0.identifier) })
+        else { return false }
+        loadImportedImage { try await ImageInput.dropped(from: provider, type: type) }
+        return true
+    }
+
+    private func loadImportedImage(_ source: @escaping @MainActor () async throws -> ImageInput) {
+        beginImageLoad {
             guard await self.confirmDiscard(), !Task.isCancelled else { return }
             let revision = self.session.revision
-            let worker = Task.detached(priority: .userInitiated) {
-                try Task.checkCancellation()
-                return try autoreleasepool { try decode() }
-            }
             do {
+                let input = try await source()
+                try Task.checkCancellation()
+                let worker = Task.detached(priority: .userInitiated) {
+                    try autoreleasepool { try input.decode() }
+                }
                 let image = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
                 try Task.checkCancellation()
                 guard self.session.revision == revision else { return }
@@ -731,40 +741,51 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let board = NSPasteboard.general
         if let url = (board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL])?.first { importImage(url); return }
         if let data = board.data(forType: .png) ?? board.data(forType: ClipboardImage.jpeg) ?? board.data(forType: .tiff) {
-            loadImportedImage { try ImageExporter.read(data: data) }
+            loadImportedImage { .data(data) }
             return
         }
         session.notify(L("剪贴板中没有图片。"))
     }
 
     func copyImage(compressed: Bool = false) {
-        let quality = compressed ? preferences.copyQuality : nil
-        cancelTextCopy()
-        clipboardRevision &+= 1
-        let version = clipboardRevision
-        let boardVersion = NSPasteboard.general.changeCount
-        historyCopyTask?.cancel()
         editorWindow?.makeFirstResponder(nil)
         guard let image = session.image else { return }
-        let state = session.state, style = session.effectiveStyle
-        let appearance = preferences.renderAppearance
-        let revision = session.revision
         let savedFile = session.hasUnsavedChanges ? nil : session.savedURL
-        historyCopyTask = Task {
+        copyImage(to: .editor, compressed: compressed, edits: session.output) { (image, savedFile) }
+    }
+
+    private func copyImage(to target: EditorSession.CopyTarget, compressed: Bool, edits: EditorSession.Output? = nil,
+                           source: @escaping @MainActor () async throws -> (CGImage, URL?)) {
+        let version = beginClipboardWrite()
+        let boardVersion = NSPasteboard.general.changeCount
+        let quality = compressed ? preferences.copyQuality : nil
+        session.copyingImage = target
+        imageCopyTask = Task {
+            defer { if self.clipboardRevision == version { self.session.copyingImage = nil } }
             do {
-                let (output, source) = try await Task.detached(priority: .userInitiated) {
+                let (image, file) = try await source()
+                try Task.checkCancellation()
+                let worker = Task.detached(priority: .userInitiated) {
                     try autoreleasepool {
-                        let rendered = try ImageRenderer.render(image: image, state: state, style: style, appearance: appearance)
+                        try Task.checkCancellation()
+                        let rendered = try edits?.render(image) ?? image
+                        try Task.checkCancellation()
                         let png = try ImageExporter.png(rendered)
                         let output = try ClipboardImage.make(rendered, quality: quality, originalPNG: png)
-                        return (output, ImageExporter.matchingFile(savedFile, png: png))
+                        let url = edits == nil ? file : ImageExporter.matchingFile(file, png: png)
+                        return (output, url)
                     }
-                }.value
+                }
+                let (output, url) = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
                 try Task.checkCancellation()
-                guard self.clipboardRevision == version,
-                      try ImageExporter.copy(output, fileURL: source, ifUnchangedSince: boardVersion) else { return }
-                if self.session.revision == revision, self.preferences.renderAppearance == appearance { self.session.markCopied() }
-                self.session.notify(compressed ? output.message() : L("已复制成图，可继续编辑。"))
+                guard self.clipboardRevision == version else { return }
+                guard try ImageExporter.copy(output, fileURL: url, ifUnchangedSince: boardVersion) else {
+                    self.session.notify(L("剪贴板已更改，未覆盖新内容。"))
+                    return
+                }
+                if let edits { self.session.markCopied(from: edits) }
+                let message = target == .editor ? L("已复制成图，可继续编辑。") : L("已复制")
+                self.session.notify(compressed ? output.message() : message)
             } catch is CancellationError {
             } catch { if !Task.isCancelled { self.showError(error) } }
         }
@@ -774,10 +795,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         guard session.image != nil, !session.historyShown, !session.isCopyingText else { return }
         session.finishEditing?()
         guard let image = session.image else { return }
-        cancelTextCopy()
-        historyCopyTask?.cancel()
-        clipboardRevision &+= 1
-        let version = clipboardRevision
+        let version = beginClipboardWrite()
         let boardVersion = NSPasteboard.general.changeCount
         let revision = session.revision
         let state = session.state, style = session.effectiveStyle
@@ -820,9 +838,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 
     func copySelectedText() {
         guard session.tool == .selectText, !session.selectedText.isEmpty else { return }
-        cancelTextCopy()
-        historyCopyTask?.cancel()
-        clipboardRevision &+= 1
+        _ = beginClipboardWrite()
         do {
             try ImageExporter.copy(text: session.selectedText)
             session.notify(L("已复制文字"))
@@ -859,22 +875,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             url = chosen
         }
         guard let image = session.image else { return Task { false } }
-        let state = session.state, style = session.effectiveStyle
-        let appearance = preferences.renderAppearance
-        let revision = session.revision
+        let request = session.output
         // Freeze each request before waiting. Confirmation saves share this same queue.
         let previous = saveTask
+        let id = UUID()
+        session.saving = id
         let task = Task {
+            defer { if session.saving == id { session.saving = nil } }
             _ = await previous?.value
             do {
                 try await Task.detached(priority: .userInitiated) {
                     try autoreleasepool {
-                        let rendered = try ImageRenderer.render(image: image, state: state, style: style, appearance: appearance)
+                        let rendered = try request.render(image)
                         try ImageExporter.save(rendered, to: url)
                     }
                 }.value
-                let unchanged = session.revision == revision && preferences.renderAppearance == appearance
-                if unchanged { session.markSaved(to: url) }
+                let unchanged = session.markSaved(to: url, from: request)
                 preferences.lastSavedURL = url
                 session.notify(L("已保存 %@", url.lastPathComponent))
                 // A save-discard confirmation must not discard edits made while saving.
@@ -1040,14 +1056,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let result = NSMenuItem(title: L(title), action: action, keyEquivalent: key); result.target = self; return result
     }
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        if menuItem.action == #selector(compressedCopyAction) || menuItem.action == #selector(copyAction) {
-            return session.image != nil && !session.historyShown && editorWindow?.isKeyWindow == true
+        let editing = session.image != nil && !session.historyShown && editorWindow?.isKeyWindow == true
+        switch menuItem.action {
+        case #selector(saveAction), #selector(saveAsAction), #selector(compressedCopyAction), #selector(copyAction):
+            return editing && session.renderError == nil
+        case #selector(copyTextAction): return editing && session.renderError == nil && !session.isCopyingText
+        case #selector(revealAction): return editing && session.savedURL != nil
+        case #selector(undo(_:)): return editing && session.canUndo
+        case #selector(redo(_:)): return editing && session.canRedo
+        case #selector(paste(_:)): return editorWindow?.isKeyWindow == true && !session.historyShown
+        default: return true
         }
-        if menuItem.action == #selector(copyTextAction) {
-            return session.image != nil && !session.historyShown && !session.isCopyingText
-                && editorWindow?.isKeyWindow == true
-        }
-        return true
     }
     @objc private func regionAction() { startCapture(.region) }
     @objc private func captureAction() { showCaptureLauncher() }

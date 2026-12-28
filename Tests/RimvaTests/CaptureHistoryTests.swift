@@ -78,11 +78,13 @@ final class CaptureHistoryTests: XCTestCase {
         let history = CaptureHistory(directory: folder)
         defer { try? FileManager.default.removeItem(at: folder) }
         let entry = history.record(try image(width: 800, height: 2400))
-        let pending = try await history.thumbnail(for: entry)
+        let pending = try await history.preview(for: entry).image
         XCTAssertEqual(pending.width, 120)
         XCTAssertEqual(pending.height, 360)
         await history.flush()
-        let thumbnail = try await history.thumbnail(for: entry)
+        let preview = try await history.preview(for: entry)
+        XCTAssertEqual(preview.size, CGSize(width: 800, height: 2400))
+        let thumbnail = preview.image
         XCTAssertEqual(thumbnail.width, 120)
         XCTAssertEqual(thumbnail.height, 360)
         XCTAssertEqual(try XCTUnwrap(NSBitmapImageRep(cgImage: thumbnail).colorAt(x: 0, y: 0)).alphaComponent,
@@ -131,6 +133,42 @@ final class CaptureHistoryTests: XCTestCase {
         } catch {
             XCTAssertFalse(history.isLoading)
         }
+        try FileManager.default.moveItem(at: blocked, to: folder.appendingPathComponent("saved-blocker"))
+        history.retryFailedWrites()
+        await history.flush()
+        XCTAssertFalse(history.hasFailedWrites)
+        let recovered = try await history.image(for: entry)
+        XCTAssertFalse(recovered === original)
+        XCTAssertEqual(recovered.width, original.width)
+        XCTAssertEqual(history.entries.map(\.id), [entry.id])
+    }
+
+    @MainActor func testRefreshDropsRemovedOriginalAndRereadsReplacedSavedImage() async throws {
+        let root = directory()
+        let saved = root.appendingPathComponent("saved", isDirectory: true)
+        let archive = root.appendingPathComponent("archive", isDirectory: true)
+        try FileManager.default.createDirectory(at: saved, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let history = CaptureHistory(directory: archive)
+        let entry = history.record(try image())
+        await history.flush()
+        let file = saved.appendingPathComponent("Rimva 周末记录.PNG")
+        try ImageExporter.save(image(width: 138), to: file)
+        try await history.load(savedDirectory: saved)
+        let external = try XCTUnwrap(history.entries.first { $0.fileURL == file })
+        XCTAssertTrue(external.matches("周末"))
+        XCTAssertTrue(external.matches("rimva"))
+        XCTAssertFalse(external.matches("absent"))
+        XCTAssertNil(entry.name, "Private archive identifiers must not become visible filenames")
+        XCTAssertTrue(entry.matches(entry.date))
+        let refresh = history.refreshID
+        try FileManager.default.moveItem(at: entry.fileURL, to: root.appendingPathComponent("moved.png"))
+        try ImageExporter.save(image(width: 285), to: file)
+        try await history.load(savedDirectory: saved)
+        XCTAssertNotEqual(history.refreshID, refresh)
+        XCTAssertEqual(history.entries.map(\.id), [external.id])
+        let preview = try await history.preview(for: external)
+        XCTAssertEqual(preview.size.width, 285)
     }
 
     @MainActor func testLoadsOrdinarySavedPNGAndJPEGFilesInPlaceWithStableIDs() async throws {

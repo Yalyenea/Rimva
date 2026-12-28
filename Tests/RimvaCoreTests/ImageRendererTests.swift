@@ -271,6 +271,30 @@ final class ImageRendererTests: XCTestCase {
         XCTAssertEqual(actual.dataProvider?.data as Data?, expected.dataProvider?.data as Data?)
     }
 
+    func testLongCropHasContinuousShadowsAndTransparentEdges() throws {
+        let source = try fixture(width: 372, height: 986) { x, y in
+            if (360..<620).contains(y), x < 132 { return [0, 0, 0, 0] }
+            return [82, 116, 168, 255]
+        }
+        let crop = CGRect(x: 13, y: 21, width: 340, height: 938)
+        for strength in [ShadowStyle.light, .standard] {
+            let style = BackgroundStyle(customHex: "#FFFFFF", padding: 48, radius: 32, shadow: strength)
+            let output = try ImageRenderer.render(image: source, state: EditState(crop: crop), style: style)
+            let data = try XCTUnwrap(output.dataProvider?.data as Data?)
+            func red(_ x: Int, _ y: Int) -> UInt8 { data[output.bytesPerRow * y + 4 * x] }
+            // Uniform edges stay smooth across the corners, even with a cropped source.
+            for y in [80, output.height - 80] {
+                for row in (y - 2)...(y + 2) {
+                    XCTAssertLessThanOrEqual(abs(Int(red(46, row)) - Int(red(46, row - 1))), 2)
+                    XCTAssertLessThan(red(46, row), 255)
+                }
+            }
+            XCTAssertEqual(red(46, 480), 255, "A transparent section casts no shadow")
+            XCTAssertLessThan(red(output.width - 46, 480), 255)
+            XCTAssertGreaterThan(red(output.width / 2, 42), red(output.width / 2, output.height - 43))
+        }
+    }
+
     func testWindowBodyControlsPaddingAndCornersWhileNativeShadowIsRetained() throws {
         let source = try fixture(width: 100, height: 100) { x, y in
             if (20..<80).contains(x), (10..<60).contains(y) { return [255, 0, 0, 255] }
@@ -289,6 +313,13 @@ final class ImageRendererTests: XCTestCase {
         XCTAssertEqual(pixel(output, x: 12, y: 12), [255, 255, 255, 255], "Round the actual window corner")
         XCTAssertEqual(pixel(output, x: 42, y: 68), [223, 223, 223, 255], "Retain the original shadow in the padding")
         XCTAssertEqual(pixel(output, x: 42, y: 30), [255, 0, 0, 255])
+        let redaction = Annotation(kind: .redact, start: CGPoint(x: 40, y: 20), end: CGPoint(x: 60, y: 40),
+                                   colorHex: "#000000")
+        let covered = try ImageRenderer.render(image: source,
+                                              state: EditState(annotations: [redaction], windowBounds: body), style: style)
+        XCTAssertEqual(pixel(covered, x: 42, y: 30), [0, 0, 0, 255])
+        XCTAssertEqual(pixel(covered, x: 42, y: 68), pixel(output, x: 42, y: 68),
+                       "A redaction inside a window must not remove its native shadow")
         style.enabled = false
         style.rounded = false
         let original = try ImageRenderer.render(image: source, state: state, style: style)

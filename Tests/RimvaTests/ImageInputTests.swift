@@ -86,6 +86,22 @@ final class ImageInputTests: XCTestCase {
         }
     }
 
+    @MainActor func testDragProvidersReadInlinePixelsAndFileURLs() async throws {
+        let directory = try fixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("带空格 sample.png")
+        try encodedImage(width: 19).write(to: file)
+        let provider = NSItemProvider(object: file as NSURL)
+        let droppedFile = try await ImageInput.dropped(from: provider, type: .fileURL)
+        XCTAssertEqual(try droppedFile.decode().width, 19)
+        for type in [UTType.png, .jpeg, .tiff] {
+            let data = try encodedImage(type: type, width: 21)
+            let provider = NSItemProvider(item: data as NSData, typeIdentifier: type.identifier)
+            let dropped = try await ImageInput.dropped(from: provider, type: type)
+            XCTAssertEqual(try dropped.decode().width, 21)
+        }
+    }
+
     func testFileImportAcceptsPNGAndJPEGButRejectsTIFF() throws {
         let directory = try fixtureDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -136,6 +152,32 @@ final class ImageInputTests: XCTestCase {
 
     func testInvalidClipboardDataIsRejected() {
         XCTAssertThrowsError(try ImageExporter.read(data: Data("not an image".utf8)))
+    }
+
+    func testExportPreservesAlphaAndTheOriginalOnFailedReplacement() throws {
+        let directory = try fixtureDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let target = directory.appendingPathComponent("透明.png")
+        let context = try XCTUnwrap(CGContext(data: nil, width: 13, height: 17, bitsPerComponent: 8,
+                                             bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 0.5))
+        context.fill(CGRect(x: 1, y: 2, width: 8, height: 9))
+        let source = try XCTUnwrap(context.makeImage())
+        try ImageExporter.save(source, to: target)
+        let encoded = try Data(contentsOf: target)
+        XCTAssertEqual(encoded, try ImageExporter.png(source))
+        let imported = try ImageExporter.read(target)
+        XCTAssertEqual(try ImageExporter.png(imported), encoded)
+
+        // A folder can take the chosen name while a large image is being encoded.
+        let conflict = directory.appendingPathComponent("taken.png", isDirectory: true)
+        try FileManager.default.createDirectory(at: conflict, withIntermediateDirectories: false)
+        let original = conflict.appendingPathComponent("original.png")
+        try encoded.write(to: original)
+        XCTAssertThrowsError(try ImageExporter.save(source, to: conflict))
+        XCTAssertEqual(try Data(contentsOf: original), encoded)
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: directory.path)), ["透明.png", "taken.png"])
     }
 
     func testCancelledDecodeDoesNotStart() async throws {

@@ -128,4 +128,36 @@ final class BackgroundLibraryTests: XCTestCase {
             XCTFail("The scanner must stop when cancelled")
         } catch is CancellationError {}
     }
+
+    @MainActor func testMissingBackgroundCanBeRestoredOrRemovedWithoutDeletingOriginal() async throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent(".tmp/background-tests/\(UUID())", isDirectory: true)
+        let image = root.appendingPathComponent("day.png")
+        let storage = defaults()
+        storage.set([image.path], forKey: "backgroundImagePaths")
+        storage.set([root.path], forKey: "backgroundFolderPaths")
+        let library = BackgroundLibrary(storage: storage)
+        defer {
+            library.cancelRefresh()
+            try? FileManager.default.removeItem(at: root)
+        }
+        try await library.refresh().value
+        XCTAssertEqual(library.missingImages, [image])
+        XCTAssertNotNil(library.error)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let expected = Data("local fixture".utf8)
+        try expected.write(to: image)
+        try await library.refresh().value
+        XCTAssertNil(library.error)
+        XCTAssertTrue(library.missingImages.isEmpty)
+        XCTAssertEqual(library.images.map(\.url), [image])
+        XCTAssertEqual(library.assets(in: root).map(\.url), [image])
+        library.removeImage(image)
+        library.removeFolder(root)
+        try await library.refresh().value
+        XCTAssertTrue(library.images.isEmpty)
+        XCTAssertTrue(library.folders.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: image), expected)
+        XCTAssertFalse(library.isLoading)
+    }
 }

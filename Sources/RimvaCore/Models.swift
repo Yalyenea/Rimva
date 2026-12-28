@@ -63,6 +63,17 @@ public enum BackgroundSource: String, Codable, CaseIterable {
     case preset, image
 }
 
+public enum BackgroundFill: Codable, Equatable {
+    case preset(BackgroundPreset)
+    case solid(String)
+    case image(String?)
+
+    public var imagePath: String? {
+        if case .image(let path) = self { return path }
+        return nil
+    }
+}
+
 public struct BackgroundStyle: Equatable, Codable {
     public static let paddingPresets: [Double] = [0, 32, 64, 96, 128, 160]
 
@@ -77,7 +88,11 @@ public struct BackgroundStyle: Equatable, Codable {
     public var contentOpacity: Double
     public var source: BackgroundSource
     public var lightImagePath: String?
-    public var darkImagePath: String?
+    public var nightFill: BackgroundFill?
+    public var darkImagePath: String? {
+        get { nightFill?.imagePath }
+        set { nightFill = newValue.map { .image($0) } }
+    }
     public var followsAppearance: Bool
 
     public init(
@@ -106,14 +121,15 @@ public struct BackgroundStyle: Equatable, Codable {
         self.contentOpacity = contentOpacity
         self.source = source
         self.lightImagePath = lightImagePath
-        self.darkImagePath = darkImagePath
+        self.nightFill = darkImagePath.map { .image($0) }
         self.followsAppearance = followsAppearance
     }
 
     private enum CodingKeys: String, CodingKey {
         case enabled, preset, customHex, padding, rounded, radius, backgroundRadius, shadow, contentOpacity
-        case source, lightImagePath, darkImagePath, followsAppearance
+        case source, lightImagePath, nightFill, followsAppearance
     }
+    private enum ImageKeys: String, CodingKey { case darkImagePath }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -131,13 +147,41 @@ public struct BackgroundStyle: Equatable, Codable {
         // Existing preferences predate image backgrounds and retain their preset appearance.
         source = try values.decodeIfPresent(BackgroundSource.self, forKey: .source) ?? .preset
         lightImagePath = try values.decodeIfPresent(String.self, forKey: .lightImagePath)
-        darkImagePath = try values.decodeIfPresent(String.self, forKey: .darkImagePath)
+        nightFill = try values.decodeIfPresent(BackgroundFill.self, forKey: .nightFill)
+        if nightFill == nil, source == .image {
+            // Only image mode used the old night path. A preset could have a stale path.
+            let images = try decoder.container(keyedBy: ImageKeys.self)
+            if let path = try images.decodeIfPresent(String.self, forKey: .darkImagePath) { nightFill = .image(path) }
+        }
         followsAppearance = try values.decodeIfPresent(Bool.self, forKey: .followsAppearance) ?? true
     }
 
-    public func imagePath(for appearance: RenderAppearance) -> String? {
-        if followsAppearance, appearance == .dark, let darkImagePath { return darkImagePath }
-        return lightImagePath ?? darkImagePath
+    public func fill(for appearance: RenderAppearance) -> BackgroundFill {
+        if followsAppearance, appearance == .dark, let nightFill { return nightFill }
+        if source == .image { return .image(lightImagePath ?? darkImagePath) }
+        if let customHex { return .solid(customHex) }
+        return .preset(preset)
+    }
+
+    public mutating func setFill(_ fill: BackgroundFill, for appearance: RenderAppearance) {
+        if followsAppearance, appearance == .dark {
+            if source == .image, lightImagePath == nil { lightImagePath = darkImagePath }
+            nightFill = fill
+            return
+        }
+        switch fill {
+        case .preset(let value):
+            source = .preset; preset = value; customHex = nil
+        case .solid(let hex):
+            source = .preset; customHex = hex
+        case .image(let path):
+            source = .image; lightImagePath = path
+        }
+    }
+
+    public mutating func useDayFillAtNight() {
+        if source == .image, lightImagePath == nil { lightImagePath = darkImagePath }
+        nightFill = nil
     }
 }
 
@@ -195,6 +239,46 @@ public struct Annotation: Identifiable, Equatable {
             width: abs(end.x - start.x),
             height: abs(end.y - start.y)
         )
+    }
+
+    package var numberBounds: CGRect {
+        let diameter = min(rect.width, rect.height)
+        return CGRect(x: rect.midX - diameter / 2, y: rect.midY - diameter / 2, width: diameter, height: diameter)
+    }
+
+    package var arrowheadLength: CGFloat {
+        min(max(CGFloat(lineWidth) * 3.5, 12), hypot(end.x - start.x, end.y - start.y) * 0.6)
+    }
+
+    /// Both drawing and selection use these paths in original image coordinates.
+    package var shapePath: CGPath {
+        let path = CGMutablePath()
+        switch kind {
+        case .rectangle, .text: path.addRect(rect)
+        case .redact: path.addRect(rect.integral)
+        case .ellipse: path.addEllipse(in: rect)
+        case .number: path.addEllipse(in: numberBounds)
+        case .triangle:
+            // Image coordinates run downward, so the apex stays at minY in every drag direction.
+            path.move(to: CGPoint(x: rect.midX, y: rect.minY))
+            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+            path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+            path.closeSubpath()
+        case .arrow, .line:
+            let dx = end.x - start.x, dy = end.y - start.y
+            guard start != end else { return path }
+            path.move(to: start)
+            path.addLine(to: end)
+            guard kind == .arrow else { return path }
+            let head = arrowheadLength
+            let angle = atan2(dy, dx)
+            for delta in [-CGFloat.pi / 6, CGFloat.pi / 6] {
+                path.move(to: end)
+                path.addLine(to: CGPoint(x: end.x - cos(angle + delta) * head,
+                                         y: end.y - sin(angle + delta) * head))
+            }
+        }
+        return path
     }
 
     public func moved(by offset: CGSize) -> Self {

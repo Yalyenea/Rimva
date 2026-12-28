@@ -13,9 +13,9 @@ A lightweight native macOS app for screenshots, backgrounds, annotations, copyin
 
 ## Install
 
-Requires macOS 14 or later. Supports Apple silicon and Intel Macs.
+Requires a Mac with Apple silicon running macOS 14 or later.
 
-1. Download the universal ZIP from [Releases](https://github.com/Yalyenea/Rimva/releases) and extract it.
+1. Download the file ending in `-arm64.zip` from [Releases](https://github.com/Yalyenea/Rimva/releases) and extract it.
 2. Drag `Rimva.app` to Applications.
 3. Release builds are not notarized by Apple. If macOS blocks the app, run this in Terminal:
 
@@ -27,7 +27,7 @@ Requires macOS 14 or later. Supports Apple silicon and Intel Macs.
 
 ## Features
 
-- Region, window, full-screen, and scrolling capture.
+- Region, window, full-screen, and scrolling capture with manual or automatic scrolling.
 - Screen recording with MP4 and GIF export.
 - Arrows, lines, rectangles, ellipses, triangles, text, numbered steps, solid redactions, cropping, undo, and redo.
 - 12 Rosé Pine background presets: six color palettes, each with gradient and abstract variants. Custom images, image folders, and macOS wallpapers are also supported.
@@ -39,7 +39,7 @@ Requires macOS 14 or later. Supports Apple silicon and Intel Macs.
 - Quiet launch at login and an optional menu bar icon.
 - An optional [command-line tool](#command-line-tool) for applying the current style to an image.
 
-The editor's background button opens a floating panel. It shares styles with Settings, so changes stay in sync. The eye button beside it hides or restores the background for the current image. Padding sets the image margins directly.
+Press `B` in the editor to open the background panel. Changes also apply in Settings. Choose a separate preset, color, or image for night mode, or reuse the day background. The eye button hides or restores the background for the current image only.
 
 The padding slider marks 0, 32, 64, 96, 128, and 160 px, while dragging accepts every integer value. In the editor, `⇧↑` / `⇧↓` moves between padding marks; `⇧+` / `⇧−` adjusts screenshot corners by 1 px.
 
@@ -71,16 +71,25 @@ Choose Copy text (`⇧⌘C`) in the region or full-screen confirmation bar to re
 
 Region capture keeps dimensions, aspect ratio, and action buttons on one row, in the order Copy text → Edit → Cancel → Capture. Enter a width and height in pixels, or choose Free, 1:1, 4:3, or 16:9. Escape cancels even when a dimension field or ratio panel has focus.
 
+In Free mode, hold Shift while dragging to select a square. Use the arrow keys to move the selection and Option + arrow keys to resize it. Hold Shift for 10-pixel steps.
+
 To select interface elements in region capture, grant Accessibility access under Settings → Capture → Detect interface elements. Hover to highlight an element, click to select it, or drag to draw an area.
 Automatic selection follows the text bounds of paragraphs and groups of paragraphs, including quotes and inline links. It keeps up to 8 points of space on each side within the window and display edges.
 
-To record, press `⌃⌥S` → `7`, drag to select an area, then choose Record. Choose Stop on the floating toolbar, then pick MP4 or GIF in the save dialog. Screen recordings are silent.
+To record, press `⌃⌥S` → `7`, drag to select an area, then choose Record. Choose Stop on the floating toolbar, then pick MP4 or GIF in the save dialog. Screen recordings are silent. You can cancel a GIF export and return to the save dialog to try again or choose MP4.
 
 Open Editor After Capture is off by default. After copying or saving, Rimva returns to the previous app and shows a compact confirmation with an Edit button styled to match the capture controls. It stays visible for four seconds. Hover to keep it visible. Choose Edit to continue working on that capture.
 
 After the confirmation disappears, `⌃⌥S` → `5` restores the latest original if the editor is empty. Existing edits are preserved. If automatic output is disabled or fails, Rimva opens the editor to retain the image.
 
-For scrolling capture, select the scrolling content, excluding fixed sidebars and scrollbars. Scroll down manually in sections; Rimva captures intermediate frames and stitches overlapping content. Before scrolling begins, the first screen stays live so caret and hover changes do not trigger a matching warning. Choose Done to apply automatic output actions, or Open in Editor to continue editing. If matching is unreliable, you can roll back, select a new region, or keep the portion already stitched.
+### Scrolling capture
+
+Press `⌃⌥S` → `2`, select the scrolling content without fixed sidebars or scrollbars, and choose **Start**.
+
+- Scroll down manually in small steps, leaving overlap between screens.
+- For automatic scrolling, grant Rimva Accessibility access in System Settings, choose **Auto-scroll**, and move the pointer inside the selection. Moving it outside pauses scrolling. Move it back to resume, or scroll manually to take over.
+
+Rimva stops advancing when there is no new content. If the preview loses its place, scroll back slightly to reconnect. Choose **Done** to apply your copy and save settings or **Open in Editor** to make changes.
 
 The first capture requires screen recording access in System Settings.
 
@@ -98,7 +107,16 @@ Hover over a tool to see its name and shortcut. Typing in a text field does not 
 | `B` | Background panel | `O` | Select text |
 | `⇧⌘C` | Copy text | | |
 
-Hold Shift while dragging with the Ellipse tool to draw a circle.
+Hold Shift to draw a square or circle, or to snap lines and arrows to 45° increments.
+
+| Shortcut | Action |
+| --- | --- |
+| `⌘1` / `⌘0` | Show actual pixels / fit to window |
+| `⌘+` / `⌘−` | Zoom in / out |
+| `⌘D` | Duplicate the selected annotation |
+| Arrow keys / Option + arrow keys | Move the selected annotation or crop by 1 / 10 pixels |
+| Return in the Crop tool | Apply the crop |
+| `⌘F` in capture history | Search by filename or date |
 
 Copying keeps the editor open. Use `⌘S` to save or `⇧⌘S` to save as. Closing or replacing an unsaved image prompts you to save.
 
@@ -118,7 +136,7 @@ Press `O` to select text directly in the image, then press `⌘C` or choose Copy
 
 The stacked-image icon at the top right opens capture history. It reads PNG, JPG, and JPEG files from the top level of the configured save folder and keeps local originals of new captures. An automatically saved capture appears once. Select a thumbnail to edit it in the current window, or use its Copy button to copy the original.
 
-Opening history, changing the save folder, or selecting Refresh reloads the files. Switching images prompts you to save unsaved edits.
+Opening history, changing the save folder, or selecting Refresh reloads the files. Use the Finder actions to locate the original or saved image. If an original could not be written, you can retry from history. Switching images prompts you to save unsaved edits.
 
 Image imports are checked before decoding: up to 32,768 pixels per side and 100 million pixels total, with a decoded-memory limit based on bit depth. Import decoding, export rendering, PNG encoding, and file writes run in the background. Saves preserve request order. If you edit the current document during scrolling capture, the completed capture stays in history without replacing those edits.
 
@@ -142,7 +160,7 @@ Rimva applies your saved style and appearance to a PNG or JPEG, even when the ap
 
 ## Development
 
-Requires macOS 14 or later, Xcode 26 or later, and [just](https://github.com/casey/just). Rimva uses Swift Package Manager with no third-party dependencies. Its Icon Composer assets require Xcode 26 or later.
+Development requires a Mac with Apple silicon, macOS 14 or later, and [just](https://github.com/casey/just). The Icon Composer assets require Xcode 26 or later. Rimva uses Swift Package Manager with no third-party dependencies.
 
 ### Configure a stable signing identity
 
@@ -167,7 +185,7 @@ just run          # Build and launch the Debug app
 just test         # Run tests in Release configuration
 just build        # Build the Release app
 just build-debug  # Build the Debug app
-just verify       # Verify the app signature
+just verify       # Verify arm64, the bundle identifier, and the signature
 just preview all  # Render both themes, languages, and appearances
 ```
 
@@ -197,7 +215,7 @@ After migration, grant screen recording access again in System Settings. Keeping
 
 ### GitHub releases
 
-GitHub Actions runs tests, builds a universal macOS app, and verifies its signature and both architectures. Pushing a tag that matches the version in `Sources/Info.plist`, such as `v0.1.0`, creates a release with the ZIP and `SHA256SUMS`. Release builds use ad hoc signing and are not notarized by Apple.
+GitHub Actions runs tests on Apple silicon and verifies that the signed app contains only arm64 code. Pushing a tag that matches the version in `Sources/Info.plist`, such as `v0.3.0`, creates a release with `Rimva-<version>-arm64.zip` and `SHA256SUMS`. Release builds use ad hoc signing and are not notarized by Apple.
 
 Run the Release workflow manually in Actions to produce build artifacts without publishing a release.
 

@@ -29,7 +29,11 @@ final class BackgroundLibrary: ObservableObject {
     @Published private(set) var images: [BackgroundAsset] = []
     @Published private(set) var folders: [URL] = []
     @Published private(set) var wallpapers: [BackgroundAsset] = []
-    @Published var error: String?
+    @Published private(set) var missingImages: [URL] = []
+    @Published private(set) var isLoading = false
+    @Published private(set) var revision = 0
+    private var unreadableFolder: String?
+    var error: String? { unreadableFolder.map { L("无法读取图片文件夹：%@", $0) } }
 
     private let storage: UserDefaults
     private let scanner: Scanner
@@ -58,7 +62,6 @@ final class BackgroundLibrary: ObservableObject {
         guard panel.runModal() == .OK else { return }
         imageURLs = Self.unique(imageURLs + panel.urls)
         storage.set(imageURLs.map(\.path), forKey: "backgroundImagePaths")
-        error = nil
         refresh()
     }
 
@@ -72,7 +75,18 @@ final class BackgroundLibrary: ObservableObject {
         guard panel.runModal() == .OK else { return }
         folders = Self.unique(folders + panel.urls)
         storage.set(folders.map(\.path), forKey: "backgroundFolderPaths")
-        error = nil
+        refresh()
+    }
+
+    func removeImage(_ url: URL) {
+        imageURLs.removeAll { $0.standardizedFileURL == url.standardizedFileURL }
+        storage.set(imageURLs.map(\.path), forKey: "backgroundImagePaths")
+        refresh()
+    }
+
+    func removeFolder(_ url: URL) {
+        folders.removeAll { $0.standardizedFileURL == url.standardizedFileURL }
+        storage.set(folders.map(\.path), forKey: "backgroundFolderPaths")
         refresh()
     }
 
@@ -83,12 +97,14 @@ final class BackgroundLibrary: ObservableObject {
     @discardableResult
     func refresh() -> Task<Void, Error> {
         cancelRefresh()
+        isLoading = true
         let currentGeneration = generation
         let imageURLs = imageURLs
         let folders = folders
         let scanner = scanner
         // File trees can contain thousands of originals; enumerate without blocking the editor.
         let task = Task { [weak self] in
+            defer { if self?.generation == currentGeneration { self?.isLoading = false } }
             try Task.checkCancellation()
             let scan = Task.detached(priority: .utility) { try scanner(imageURLs, folders) }
             // Detached work does not inherit cancellation from the task awaiting its value.
@@ -100,9 +116,13 @@ final class BackgroundLibrary: ObservableObject {
             try Task.checkCancellation()
             guard let self, self.generation == currentGeneration else { return }
             self.images = result.images
+            let found = Set(result.images.map(\.id))
+            self.missingImages = imageURLs.filter { !found.contains($0.standardizedFileURL.path) }
             self.folderAssets = result.folders
             self.wallpapers = result.wallpapers
-            if let folder = result.unreadableFolder { self.error = L("无法读取图片文件夹：%@", folder) }
+            self.unreadableFolder = result.unreadableFolder
+            self.revision += 1
+            NotificationCenter.default.post(name: .rimvaBackgroundLibraryChanged, object: self)
         }
         refreshTask = task
         return task
@@ -112,6 +132,7 @@ final class BackgroundLibrary: ObservableObject {
         generation += 1
         refreshTask?.cancel()
         refreshTask = nil
+        isLoading = false
     }
 
     nonisolated static func scanAssets(_ imageURLs: [URL], _ folders: [URL]) throws -> ScanResult {
@@ -198,4 +219,8 @@ final class BackgroundLibrary: ObservableObject {
             return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
         }
     }
+}
+
+extension Notification.Name {
+    static let rimvaBackgroundLibraryChanged = Notification.Name("rimvaBackgroundLibraryChanged")
 }

@@ -7,7 +7,7 @@ final class CaptureFeedback {
     private var panel: NSPanel?
     private var dismissTask: Task<Void, Never>?
 
-    func show(message: String, edit: (() -> Void)? = nil) {
+    func show(message: String, savedFile: URL? = nil, edit: (() -> Void)? = nil) {
         close()
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
         let panel = NSPanel(contentRect: .zero,
@@ -29,7 +29,7 @@ final class CaptureFeedback {
                 action()
             }
         }
-        let content = FeedbackHostingView(rootView: CaptureFeedbackView(message: message, edit: editAction, hover: { [weak self, weak panel] hovering in
+        let content = FeedbackHostingView(rootView: CaptureFeedbackView(message: message, edit: editAction, savedFile: savedFile, hover: { [weak self, weak panel] hovering in
             guard let self, let panel, self.panel === panel else { return }
             self.dismissTask?.cancel()
             if !hovering { self.scheduleDismissal() }
@@ -45,7 +45,13 @@ final class CaptureFeedback {
         // Show feedback without reactivating Rimva or giving the panel focus.
         NSApp.unhideWithoutActivation()
         panel.orderFrontRegardless()
+        Self.announce(message)
         scheduleDismissal()
+    }
+
+    static func announce(_ message: String) {
+        NSAccessibility.post(element: NSApplication.shared, notification: .announcementRequested,
+                             userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
     }
 
     private func scheduleDismissal() {
@@ -80,6 +86,7 @@ private final class FeedbackHostingView<Content: View>: NSHostingView<Content> {
 private struct CaptureFeedbackView: View {
     let message: String
     var edit: (() -> Void)?
+    let savedFile: URL?
     var hover: (Bool) -> Void
     @ObservedObject private var preferences = Preferences.shared
 
@@ -92,6 +99,15 @@ private struct CaptureFeedbackView: View {
                     .frame(width: 12)
                     .accessibilityHidden(true)
                 Text(message)
+            }
+            if let savedFile {
+                Button { NSWorkspace.shared.activateFileViewerSelecting([savedFile]) } label: {
+                    Image(systemName: "folder").font(.system(size: 12))
+                }
+                .buttonStyle(ThemedActionStyle())
+                .accessibilityLabel(L("在访达中显示"))
+                .accessibilityValue(savedFile.lastPathComponent)
+                .help(L("%@（%@）", L("在访达中显示"), savedFile.lastPathComponent))
             }
             if let edit { Button(action: edit) {
                 HStack(spacing: 5) {

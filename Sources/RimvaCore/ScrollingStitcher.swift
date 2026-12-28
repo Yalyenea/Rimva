@@ -146,8 +146,12 @@ public struct ScrollingStitcher {
                         Double(max(1, min(maximumHeight, 2_400))) / Double(height))
         let previewWidth = max(1, Int(Double(width) * scale))
         let previewHeight = max(1, Int(Double(height) * scale))
-        var data = Data(count: previewWidth * previewHeight * 4)
-        let columns = (0..<previewWidth).map { min(width - 1, ($0 * 2 + 1) * width / (previewWidth * 2)) * 4 }
+        // Sample across strip boundaries before filtering. A single nearest pixel
+        // per cell makes thin text disappear and shimmer as the aspect ratio changes.
+        let sampleWidth = min(width, previewWidth * 2)
+        let sampleHeight = min(height, previewHeight * 2)
+        var data = Data(count: sampleWidth * sampleHeight * 4)
+        let columns = (0..<sampleWidth).map { ($0 * 2 + 1) * width / (sampleWidth * 2) * 4 }
         data.withUnsafeMutableBytes { output in
             let target = output.bindMemory(to: UInt8.self).baseAddress!
             var firstRow = 0
@@ -155,12 +159,12 @@ public struct ScrollingStitcher {
             for strip in strips {
                 strip.bytes.withUnsafeBytes { input in
                     let source = input.bindMemory(to: UInt8.self).baseAddress!
-                    while targetRow < previewHeight {
-                        let sourceRow = min(height - 1, (targetRow * 2 + 1) * height / (previewHeight * 2))
+                    while targetRow < sampleHeight {
+                        let sourceRow = (targetRow * 2 + 1) * height / (sampleHeight * 2)
                         guard sourceRow < firstRow + strip.height else { break }
                         let sourceStart = (sourceRow - firstRow) * width * 4
-                        for x in 0..<previewWidth {
-                            let destination = (targetRow * previewWidth + x) * 4
+                        for x in 0..<sampleWidth {
+                            let destination = (targetRow * sampleWidth + x) * 4
                             let origin = sourceStart + columns[x]
                             for channel in 0..<4 { target[destination + channel] = source[origin + channel] }
                         }
@@ -169,6 +173,20 @@ public struct ScrollingStitcher {
                 }
                 firstRow += strip.height
             }
+        }
+        if sampleWidth != previewWidth || sampleHeight != previewHeight {
+            var filtered = Data(count: previewWidth * previewHeight * 4)
+            let result = data.withUnsafeMutableBytes { input in
+                filtered.withUnsafeMutableBytes { output in
+                    var source = vImage_Buffer(data: input.baseAddress, height: vImagePixelCount(sampleHeight),
+                                               width: vImagePixelCount(sampleWidth), rowBytes: sampleWidth * 4)
+                    var target = vImage_Buffer(data: output.baseAddress, height: vImagePixelCount(previewHeight),
+                                               width: vImagePixelCount(previewWidth), rowBytes: previewWidth * 4)
+                    return vImageScale_ARGB8888(&source, &target, nil, vImage_Flags(kvImageDoNotTile))
+                }
+            }
+            guard result == kvImageNoError else { throw ScrollingStitchingError.allocationFailed }
+            data = filtered
         }
         guard let provider = CGDataProvider(data: data as CFData),
               let result = CGImage(
@@ -276,9 +294,9 @@ public struct ScrollingStitcher {
                             for x in 0..<sampleWidth {
                                 let start = x * width / sampleWidth
                                 let end = (x + 1) * width / sampleWidth
-                                var minimumR = 255, minimumG = 255, minimumB = 255
-                                var maximumR = 0, maximumG = 0, maximumB = 0
-                                var sumR = 0, sumG = 0, sumB = 0
+                                var low = SIMD4<UInt8>(repeating: 255)
+                                var high = SIMD4<UInt8>(repeating: 0)
+                                var sum = SIMD4<UInt32>(repeating: 0)
                                 // Accumulate all channels in one source traversal.
                                 // Cache native directional edges in the same pass:
                                 // every candidate can reuse them without repeating
@@ -289,38 +307,33 @@ public struct ScrollingStitcher {
                                 let flat = memcmp(source + first, source + first + 4, (end - start - 1) * 4) == 0
                                     && (y == 0 || memcmp(source + first, source + first - rowBytes, (end - start) * 4) == 0)
                                 if flat {
-                                    minimumR = Int(source[first]); maximumR = minimumR
-                                    minimumG = Int(source[first + 1]); maximumG = minimumG
-                                    minimumB = Int(source[first + 2]); maximumB = minimumB
-                                    sumR = minimumR * (end - start)
-                                    sumG = minimumG * (end - start)
-                                    sumB = minimumB * (end - start)
+                                    low = ScrollingStitcher.pixel(source, at: first)
+                                    high = low
+                                    sum = SIMD4<UInt32>(truncatingIfNeeded: low) &* UInt32(end - start)
                                     if start > 0, ScrollingStitcher.delta(source, first, source, first - 4) > 16 {
                                         edge[row + start] = 2
                                     }
                                 }
                                 for sourceX in start..<(flat ? start : end) {
                                     let index = (row + sourceX) * 4
-                                    let r = Int(source[index])
-                                    let g = Int(source[index + 1])
-                                    let b = Int(source[index + 2])
-                                    minimumR = min(minimumR, r); maximumR = max(maximumR, r); sumR += r
-                                    minimumG = min(minimumG, g); maximumG = max(maximumG, g); sumG += g
-                                    minimumB = min(minimumB, b); maximumB = max(maximumB, b); sumB += b
+                                    let pixel = ScrollingStitcher.pixel(source, at: index)
+                                    low = pointwiseMin(low, pixel)
+                                    high = pointwiseMax(high, pixel)
+                                    sum &+= SIMD4<UInt32>(truncatingIfNeeded: pixel)
                                     var mask: UInt8 = 0
                                     if y > 0, ScrollingStitcher.delta(source, index, source, index - rowBytes) > 16 { mask |= 1 }
                                     if sourceX > 0, ScrollingStitcher.delta(source, index, source, index - 4) > 16 { mask |= 2 }
                                     edge[row + sourceX] = mask
                                 }
                                 let count = end - start
-                                let meanR = sumR / count, meanG = sumG / count, meanB = sumB / count
+                                let meanR = Int(sum.x) / count, meanG = Int(sum.y) / count, meanB = Int(sum.z) / count
                                 let index = (y * sampleWidth + x) * 12
-                                target[index] = UInt8(minimumR)
-                                target[index + 1] = UInt8(minimumG)
-                                target[index + 2] = UInt8(minimumB)
-                                target[index + 4] = UInt8(maximumR)
-                                target[index + 5] = UInt8(maximumG)
-                                target[index + 6] = UInt8(maximumB)
+                                target[index] = low.x
+                                target[index + 1] = low.y
+                                target[index + 2] = low.z
+                                target[index + 4] = high.x
+                                target[index + 5] = high.y
+                                target[index + 6] = high.z
                                 target[index + 8] = UInt8(meanR)
                                 target[index + 9] = UInt8(meanG)
                                 target[index + 10] = UInt8(meanB)
@@ -328,7 +341,8 @@ public struct ScrollingStitcher {
                                 target[index + 3] = source[center]
                                 target[index + 7] = source[center + 1]
                                 target[index + 11] = source[center + 2]
-                                let ranged = max(maximumR - minimumR, maximumG - minimumG, maximumB - minimumB) > 16
+                                let range = high &- low
+                                let ranged = max(range.x, range.y, range.z) > 16
                                 if ranged { features[y] |= UInt64(1) << x }
                                 let above = y > 0 ? index - sampleWidth * 12 : index
                                 let left = x > 0 ? index - 12 : index
@@ -378,10 +392,21 @@ public struct ScrollingStitcher {
         return Data(bytesNoCopy: memory, count: byteCount, deallocator: .free)
     }
 
+    // Four lanes preserve the original per-channel thresholds, including alpha.
+    // Image data is byte-addressed; individual pixels need not be SIMD-aligned.
+    @inline(__always)
+    private static func pixel(_ source: UnsafePointer<UInt8>, at index: Int) -> SIMD4<UInt8> {
+        UnsafeRawPointer(source + index).loadUnaligned(as: SIMD4<UInt8>.self)
+    }
+
+    @inline(__always)
+    private static func delta(_ lhs: SIMD4<UInt8>, _ rhs: SIMD4<UInt8>) -> Int {
+        Int((pointwiseMax(lhs, rhs) &- pointwiseMin(lhs, rhs)).max())
+    }
+
     @inline(__always)
     private static func delta(_ a: UnsafePointer<UInt8>, _ ai: Int, _ b: UnsafePointer<UInt8>, _ bi: Int) -> Int {
-        max(abs(Int(a[ai]) - Int(b[bi])), abs(Int(a[ai + 1]) - Int(b[bi + 1])),
-            abs(Int(a[ai + 2]) - Int(b[bi + 2])), abs(Int(a[ai + 3]) - Int(b[bi + 3])))
+        delta(pixel(a, at: ai), pixel(b, at: bi))
     }
 
     private static func equivalent(_ a: Raster, _ b: Raster) -> Bool {
@@ -391,13 +416,16 @@ public struct ScrollingStitcher {
             b.bytes.withUnsafeBytes { second in
                 let p = first.bindMemory(to: UInt8.self).baseAddress!
                 let q = second.bindMemory(to: UInt8.self).baseAddress!
-                var bias = [Int64](repeating: 0, count: 4)
+                var bias = SIMD4<Int32>(repeating: 0)
                 for index in stride(from: 0, to: first.count, by: 4) {
-                    guard delta(p, index, q, index) <= 3 else { return false }
-                    for channel in 0..<4 { bias[channel] += Int64(p[index + channel]) - Int64(q[index + channel]) }
+                    let lhs = pixel(p, at: index)
+                    let rhs = pixel(q, at: index)
+                    guard delta(lhs, rhs) <= 3 else { return false }
+                    // At most 80 million pixels contribute at most three per channel.
+                    bias &+= SIMD4<Int32>(truncatingIfNeeded: lhs) &- SIMD4<Int32>(truncatingIfNeeded: rhs)
                 }
                 // A global color change is a different frame, even on a blank page.
-                return bias.allSatisfy { abs($0) * 2 <= Int64(pixelCount) }
+                return bias.indices.allSatisfy { abs(Int(bias[$0])) * 2 <= pixelCount }
             }
         }
     }
@@ -616,6 +644,8 @@ public struct ScrollingStitcher {
         var biasR: Int64 = 0, biasG: Int64 = 0, biasB: Int64 = 0
         for y in 0..<rows {
             var rowFeatures = 0
+            // A row fits in Int32. Accumulate the full overlap in Int64 below.
+            var rowBias = SIMD4<Int32>(repeating: 0)
             let rowA = (startA + y) * a.width
             let rowB = (startB + y) * a.width
             // Cached vertical edges refer to the pixel above. Match the original
@@ -625,17 +655,15 @@ public struct ScrollingStitcher {
             for x in 0..<a.width {
                 let ai = (rowA + x) * 4
                 let bi = (rowB + x) * 4
-                let r = Int(p[ai]) - Int(q[bi])
-                let g = Int(p[ai + 1]) - Int(q[bi + 1])
-                let b = Int(p[ai + 2]) - Int(q[bi + 2])
-                let alpha = Int(p[ai + 3]) - Int(q[bi + 3])
-                let difference = max(abs(r), abs(g), abs(b), abs(alpha))
+                let lhs = pixel(p, at: ai)
+                let rhs = pixel(q, at: bi)
+                let difference = delta(lhs, rhs)
                 if difference > 12 {
                     different += 1
                     if different > allowedDifferent { return nil }
                 }
                 error += Int64(min(difference, 24))
-                biasR += Int64(r); biasG += Int64(g); biasB += Int64(b)
+                rowBias &+= SIMD4<Int32>(truncatingIfNeeded: lhs) &- SIMD4<Int32>(truncatingIfNeeded: rhs)
                 let horizontal = (edgesA[rowA + x] | edgesB[rowB + x]) & 2 != 0
                 let vertical = rows > 1 && (edgesA[verticalA + x] | edgesB[verticalB + x]) & 1 != 0
                 if vertical || horizontal {
@@ -644,6 +672,9 @@ public struct ScrollingStitcher {
                     if difference > 12 { differentFeatures += 1 }
                 }
             }
+            biasR += Int64(rowBias.x)
+            biasG += Int64(rowBias.y)
+            biasB += Int64(rowBias.z)
             if rowFeatures > 0 { informativeRows += 1 }
         }
         let allowedBias = Int64(count) * 2

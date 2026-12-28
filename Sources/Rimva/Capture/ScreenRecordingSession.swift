@@ -18,6 +18,7 @@ final class ScreenRecordingSession: NSObject {
 
     private var task: Task<Void, Never>?
     private var firstFrameTimeout: Task<Void, Never>?
+    private var exportTask: Task<Void, Error>?
     private var ending: Ending?
     private var endWaiter: CheckedContinuation<Ending, Never>?
     private var controls: ScreenRecordingControls?
@@ -36,6 +37,7 @@ final class ScreenRecordingSession: NSObject {
             }
             firstFrameTimeout?.cancel()
             firstFrameTimeout = nil
+            exportTask = nil
             ending = nil
             controls?.close()
             controls = nil
@@ -47,6 +49,10 @@ final class ScreenRecordingSession: NSObject {
 
     func cancel() {
         guard isActive else { return }
+        if let exportTask {
+            exportTask.cancel()
+            return
+        }
         requestEnd(.discard)
         task?.cancel()
         controls?.close()
@@ -136,20 +142,28 @@ final class ScreenRecordingSession: NSObject {
         }
 
         // Retain the original MP4 while the user chooses where and how to save it.
-        var lastFailure: (url: URL, format: RecordingExport.Format, reason: Error)?
+        var previous: (url: URL, format: RecordingExport.Format, reason: Error?)?
         while true {
             try Task.checkCancellation()
             controls.hide()
-            guard let (destination, format) = await chooseDestination(after: lastFailure) else { return nil }
+            guard let (destination, format) = await chooseDestination(after: previous) else { return nil }
             try Task.checkCancellation()
-            controls.showProgress()
+            controls.showExport(format, progress: 0)
+            let export = Task {
+                try await RecordingExport.save(video, to: destination, format: format) { fraction in
+                    controls.showExport(format, progress: fraction)
+                }
+            }
+            exportTask = export
+            defer { exportTask = nil }
             do {
-                try await RecordingExport.save(video, to: destination, format: format)
+                try await export.value
                 return destination
             } catch is CancellationError {
-                throw CancellationError()
+                // Cancelling a slow export returns to Save with the original MP4 intact.
+                previous = (destination, format, nil)
             } catch {
-                lastFailure = (destination, format, error)
+                previous = (destination, format, error)
             }
         }
     }
@@ -174,17 +188,17 @@ final class ScreenRecordingSession: NSObject {
         return await withCheckedContinuation { endWaiter = $0 }
     }
 
-    private func chooseDestination(after failure: (url: URL, format: RecordingExport.Format, reason: Error)?)
+    private func chooseDestination(after previous: (url: URL, format: RecordingExport.Format, reason: Error?)?)
         async -> (URL, RecordingExport.Format)? {
-        let format = failure?.format ?? .mp4
+        let format = previous?.format ?? .mp4
         let panel = NSSavePanel()
         panel.title = L("保存录屏")
         panel.prompt = L("保存")
         panel.allowedContentTypes = [format.type]
-        panel.directoryURL = failure?.url.deletingLastPathComponent() ?? Preferences.shared.saveFolder
+        panel.directoryURL = previous?.url.deletingLastPathComponent() ?? Preferences.shared.saveFolder
         panel.canCreateDirectories = true
         let name = (ImageExporter.suggestedName() as NSString).deletingPathExtension
-        panel.nameFieldStringValue = failure?.url.lastPathComponent ?? "\(name).\(format.fileExtension)"
+        panel.nameFieldStringValue = previous?.url.lastPathComponent ?? "\(name).\(format.fileExtension)"
 
         let popup = NSPopUpButton(frame: .zero, pullsDown: false)
         popup.addItems(withTitles: RecordingExport.Format.allCases.map(\.rawValue))
@@ -202,8 +216,8 @@ final class ScreenRecordingSession: NSObject {
         accessory.spacing = 8
         accessory.alignment = .leading
         accessory.edgeInsets = NSEdgeInsets(top: 6, left: 12, bottom: 6, right: 12)
-        if let failure {
-            let error = NSTextField(wrappingLabelWithString: L("保存录屏失败：%@", failure.reason.localizedDescription))
+        if let reason = previous?.reason {
+            let error = NSTextField(wrappingLabelWithString: L("保存录屏失败：%@", reason.localizedDescription))
             error.preferredMaxLayoutWidth = 384
             error.textColor = Preferences.shared.palette.error
             accessory.addArrangedSubview(error)
@@ -212,13 +226,24 @@ final class ScreenRecordingSession: NSObject {
         panel.accessoryView = accessory
 
         savePanel = panel
+        defer { savePanel = nil }
         NSApp.activate()
-        let response = await withCheckedContinuation { continuation in
-            panel.begin { continuation.resume(returning: $0) }
+        while !Task.isCancelled {
+            let response = await withCheckedContinuation { continuation in
+                panel.begin { continuation.resume(returning: $0) }
+            }
+            if response == .OK, let url = panel.url {
+                return (url, RecordingExport.Format.allCases[popup.indexOfSelectedItem])
+            }
+            guard !Task.isCancelled else { return nil }
+            let alert = NSAlert()
+            alert.messageText = L("录屏尚未保存")
+            alert.informativeText = L("丢弃后将无法恢复这段录屏。")
+            alert.addButton(withTitle: L("返回保存"))
+            alert.addButton(withTitle: L("丢弃录屏")).hasDestructiveAction = true
+            if alert.runModal() == .alertSecondButtonReturn { return nil }
         }
-        savePanel = nil
-        guard response == .OK, let url = panel.url else { return nil }
-        return (url, RecordingExport.Format.allCases[popup.indexOfSelectedItem])
+        return nil
     }
 
     @objc private func changeFormat(_ popup: NSPopUpButton) {
@@ -398,14 +423,20 @@ enum RecordingExport {
         var fileExtension: String { rawValue.lowercased() }
     }
 
-    static func save(_ video: URL, to destination: URL, format: Format) async throws {
+    static func save(_ video: URL, to destination: URL, format: Format,
+                     progress: @MainActor @Sendable (Double) -> Void = { _ in }) async throws {
+        try Task.checkCancellation()
         let files = FileManager.default
         let overwrite = files.fileExists(atPath: destination.path)
-        let staged = destination.deletingLastPathComponent().appendingPathComponent(".rimva-\(UUID().uuidString)")
-        defer { try? files.removeItem(at: staged) }
+        // ImageIO may leave its own temporary sibling when a GIF is cancelled.
+        // Isolate all of them on the destination volume for atomic publication.
+        let staging = destination.deletingLastPathComponent().appendingPathComponent(".rimva-\(UUID())", isDirectory: true)
+        try files.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: staging) }
+        let staged = staging.appendingPathComponent("capture.\(format.fileExtension)")
         switch format {
         case .mp4: try files.copyItem(at: video, to: staged)
-        case .gif: try await writeGIF(from: video, to: staged)
+        case .gif: try await writeGIF(from: video, to: staged, progress: progress)
         }
         try Task.checkCancellation()
         // Publish only a completed file. Keep a file that appeared after Save intact.
@@ -416,12 +447,13 @@ enum RecordingExport {
         }
     }
 
-    private static func writeGIF(from video: URL, to output: URL) async throws {
+    private static func writeGIF(from video: URL, to output: URL,
+                                 progress: @MainActor @Sendable (Double) -> Void) async throws {
         let asset = AVURLAsset(url: video)
         let duration = try await asset.load(.duration).seconds
         guard duration.isFinite, duration > 0 else { throw ScreenRecordingError.gifEncoding }
         // Keep export work bounded. Longer clips keep their duration and use fewer frames per second.
-        let frameCount = Int(min(300, max(1, (duration * 10).rounded(.down))))
+        let frameCount = Int(min(300, max(duration >= 0.04 ? 2 : 1, (duration * 10).rounded())))
         let frameDuration = duration / Double(frameCount)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
@@ -433,12 +465,15 @@ enum RecordingExport {
         CGImageDestinationSetProperties(output, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
         for index in 0..<frameCount {
             try Task.checkCancellation()
-            let time = CMTime(seconds: Double(index) * frameDuration, preferredTimescale: 600)
+            // Preserve a final change made between the last regular sample and Stop.
+            let seconds = index > 0 && index == frameCount - 1 ? duration - 1.0 / 600 : Double(index) * frameDuration
+            let time = CMTime(seconds: seconds, preferredTimescale: 600)
             let (frame, _) = try await generator.image(at: time)
             let delay = max(0.02, (((Double(index) + 1) * frameDuration * 100).rounded()
                                    - (Double(index) * frameDuration * 100).rounded()) / 100)
             let metadata = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: delay]]
             autoreleasepool { CGImageDestinationAddImage(output, frame, metadata as CFDictionary) }
+            await progress(Double(index + 1) / Double(frameCount))
         }
         try Task.checkCancellation()
         guard CGImageDestinationFinalize(output) else { throw ScreenRecordingError.gifEncoding }

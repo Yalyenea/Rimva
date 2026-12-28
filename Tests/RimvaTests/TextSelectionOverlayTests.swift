@@ -75,6 +75,38 @@ final class TextSelectionOverlayTests: XCTestCase {
         XCTAssertEqual(native.text, text)
     }
 
+    @MainActor func testCanvasCanRetryANoTextResultAndRecognizeTheNextDocument() async throws {
+        try XCTSkipUnless(TextSelectionOverlay.isSupported, "Live Text is unavailable on this Mac")
+        _ = NSApplication.shared
+        let session = EditorSession()
+        let canvas = EditorCanvas(session: session)
+        let blank = try XCTUnwrap(image().cropping(to: CGRect(x: 0, y: 200, width: 900, height: 100)))
+        session.load(blank)
+        session.selectTool(.selectText)
+        func analyze() async throws {
+            canvas.updateTextSelection()
+            for _ in 0..<200 {
+                if session.textSelectionState != .idle && session.textSelectionState != .loading { return }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTFail("Live Text did not finish")
+        }
+        try await analyze()
+        XCTAssertEqual(session.textSelectionState, .empty)
+        XCTAssertTrue(session.textSelectionState.canRetry)
+        session.textSelectionState = .idle
+        try await analyze()
+        XCTAssertEqual(session.textSelectionState, .empty)
+        session.selectTool(.select)
+        canvas.updateTextSelection()
+        session.load(try image())
+        session.selectTool(.selectText)
+        try await analyze()
+        XCTAssertEqual(session.textSelectionState, .ready)
+        XCTAssertTrue(session.selectedText.isEmpty)
+        canvas.stopTextSelection()
+    }
+
     @MainActor func testResetClearsResultsAndRejectsAnalysisThatFinishesLater() async throws {
         let (adapter, native) = try makeOverlay()
         _ = try await adapter.analyze(image())

@@ -69,7 +69,8 @@ struct AnnotationToolbar: View {
 
             if session.selectedID != nil {
                 separator
-                IconButton(title: L("删除标注"), symbol: "trash", action: session.deleteSelected)
+                IconButton(title: L("创建标注副本"), symbol: "plus.square.on.square", shortcut: "⌘D", action: session.duplicateSelected)
+                IconButton(title: L("删除标注"), symbol: "trash", shortcut: "⌫", action: session.deleteSelected)
             }
         }
         .padding(.horizontal, 6)

@@ -17,6 +17,7 @@ enum EditorToolbarMetrics {
 
 final class EditorWindow: NSWindow {
     weak var session: EditorSession?
+    var closeHistory: (() -> Void)?
 
     override func update() {
         alignWindowControls()
@@ -61,19 +62,56 @@ final class EditorWindow: NSWindow {
         }
         // The window receives letters even before a canvas click gives it focus.
         // Text entry and modified menu commands keep their normal event handling.
-        guard event.type == .keyDown, let session, session.image != nil, !session.historyShown,
-              attachedSheet == nil, !(firstResponder is NSTextView),
-              event.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
+        guard event.type == .keyDown, let session, attachedSheet == nil, !(firstResponder is NSTextView) else {
             super.sendEvent(event)
             return
         }
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        if session.historyShown && event.keyCode == 53 { closeHistory?(); return }
+        guard session.image != nil, !session.historyShown else { super.sendEvent(event); return }
+        if session.renderError != nil {
+            if modifiers.isEmpty && event.charactersIgnoringModifiers?.lowercased() == "b" {
+                session.backgroundShown.toggle()
+            } else { super.sendEvent(event) }
+            return
+        }
+        // AppKit already offered key equivalents to the menu (including custom copy shortcuts).
+        if let command = CanvasCommand(keyCode: Int(event.keyCode), modifiers: modifiers) {
+            switch command {
+            case .zoomIn: session.zoomBy(1.25)
+            case .zoomOut: session.zoomBy(1 / 1.25)
+            case .fit: session.zoom = nil
+            case .actualSize: session.zoom = 1
+            case .duplicate: session.duplicateSelected()
+            }
+            return
+        }
         if session.tool == .selectText {
-            if event.keyCode == 53 || event.charactersIgnoringModifiers?.lowercased() == "o" {
+            if modifiers.isEmpty && (event.keyCode == 53 || event.charactersIgnoringModifiers?.lowercased() == "o") {
                 session.selectTool(.select)
             } else {
                 super.sendEvent(event)
             }
             return
+        }
+        if (modifiers.isEmpty || modifiers == .option), (123...126).contains(event.keyCode),
+           session.selectedID != nil || session.tool == .crop {
+            let step: CGFloat = modifiers == .option ? 10 : 1
+            let x = event.keyCode == 123 ? -step : event.keyCode == 124 ? step : 0
+            let y = event.keyCode == 126 ? -step : event.keyCode == 125 ? step : 0
+            session.nudge(by: CGSize(width: x, height: y), repeating: event.isARepeat)
+            return
+        }
+        guard modifiers.isEmpty || modifiers == .shift else { super.sendEvent(event); return }
+        switch event.keyCode {
+        case 51, 117: session.deleteSelected(); return
+        case 53:
+            if session.backgroundShown { session.backgroundShown = false }
+            else { session.selectTool(.select); session.selectedID = nil }
+            return
+        case 36, 76:
+            if session.tool == .crop { session.applyCrop(); return }
+        default: break
         }
         if adjustStyle(with: event, session: session) { return }
         guard let key = event.charactersIgnoringModifiers?.lowercased() else {
@@ -120,6 +158,8 @@ extension Color {
 struct IconButton: View {
     @ObservedObject private var preferences = Preferences.shared
     @State private var hovered = false
+    @Environment(\.isEnabled) private var available
+    @FocusState private var focused: Bool
     let title: String
     let symbol: String
     var shortcut: String? = nil
@@ -130,6 +170,7 @@ struct IconButton: View {
     var action: () -> Void
     private var help: String { shortcut.map { L("%@（%@）", title, $0) } ?? title }
     var body: some View {
+        let highlighted = active || (available && enabled && !busy && hovered)
         ZStack {
             Button {
                 hovered = false
@@ -143,13 +184,20 @@ struct IconButton: View {
                     .environment(\.locale, Locale(identifier: "en"))
                     .frame(width: EditorToolbarMetrics.buttonSide, height: EditorToolbarMetrics.buttonSide)
                     .foregroundStyle(Color(nsColor: primary ? preferences.palette.onAccent : active ? preferences.palette.accentText : preferences.palette.text))
-                    .background(primary ? Color(nsColor: preferences.palette.accent) : active ? Color(nsColor: preferences.palette.selection) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                    .background(primary ? Color(nsColor: preferences.palette.accent) : highlighted ? Color(nsColor: preferences.palette.selection) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                    .overlay {
+                        if focused {
+                            RoundedRectangle(cornerRadius: 5).strokeBorder(Color(nsColor: preferences.palette.accentText), lineWidth: 1.5)
+                        }
+                    }
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .focused($focused)
             .disabled(!enabled || busy)
             .accessibilityLabel(title)
-            .accessibilityHint(help)
+            .accessibilityHint(shortcut ?? "")
+            .accessibilityAddTraits(active ? .isSelected : [])
         }
         // Keep hover tracking enabled around an unavailable action, including the empty editor.
         .contentShape(Rectangle())
@@ -235,14 +283,15 @@ private struct IconHelpBubble: View {
 struct CopyImageButton: View {
     let optionHeld: Bool
     var primary = false
+    var busy = false
     var shortcut: String?
     var copy: (Bool) -> Void
 
     var body: some View {
-        let title = primary ? L("复制成图") : L("复制截图")
+        let title = primary ? L("复制成图") : L("复制原图")
         IconButton(title: optionHeld ? L("压缩复制") : title,
                    symbol: optionHeld ? "arrow.down.right.and.arrow.up.left" : "square.on.square",
-                   shortcut: shortcut, primary: primary) {
+                   shortcut: shortcut, primary: primary, busy: busy) {
             copy(NSEvent.modifierFlags.contains(.option))
         }
         .contextMenu {
@@ -258,6 +307,7 @@ struct EditorView: View {
     @ObservedObject private var preferences = Preferences.shared
     let controller: AppController
     @ObservedObject private var hotKey: HotKey
+    @State private var dropTargeted = false
     init(session: EditorSession, controller: AppController) {
         self.session = session
         self.controller = controller
@@ -272,12 +322,13 @@ struct EditorView: View {
                 ZStack(alignment: .top) {
                     Color.rimvaCanvas
                     if session.historyShown {
-                        CaptureHistoryView(history: history, optionHeld: session.optionHeld, canReturnToEditor: session.image != nil,
+                        CaptureHistoryView(history: history, optionHeld: session.optionHeld, copying: session.copyingImage,
+                                           canReturnToEditor: session.image != nil,
                                            back: { controller.setHistoryShown(false) }, capture: controller.showCaptureLauncher,
                                            open: controller.openCapture, copy: controller.copyCapture,
                                            refresh: controller.refreshCaptureHistory)
                     } else if session.image != nil {
-                        CanvasView(session: session, onImport: controller.importImage, onPaste: controller.pasteImage,
+                        CanvasView(session: session, onPaste: controller.pasteImage,
                                    onCopySelectedText: controller.copySelectedText)
                         if session.tool != .select || session.selectedID != nil { contextTools.padding(.top, 12) }
                         VStack {
@@ -295,10 +346,40 @@ struct EditorView: View {
                                 viewportControls.fixedSize(horizontal: true, vertical: true)
                             }.padding(10)
                         }
+                        if let error = session.renderError {
+                            VStack(spacing: 12) {
+                                Image(systemName: "exclamationmark.triangle").font(.system(size: 24, weight: .light))
+                                    .foregroundStyle(Color(nsColor: preferences.palette.warning)).accessibilityHidden(true)
+                                Text(error).font(.system(size: 13)).multilineTextAlignment(.center).frame(maxWidth: 440)
+                                HStack(spacing: 8) {
+                                    if session.canUndo { Button(L("撤销"), action: session.undo).buttonStyle(ThemedActionStyle()) }
+                                    Button(L("背景外观")) { session.backgroundShown = true }.buttonStyle(ThemedActionStyle())
+                                    if session.effectiveStyle.enabled {
+                                        Button(L("隐藏当前图片的背景")) { session.setBackgroundHidden(true) }
+                                            .buttonStyle(ThemedActionStyle(prominent: true))
+                                    }
+                                }
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Color.rimvaCanvas)
+                        }
                     } else { emptyState }
+                    if dropTargeted {
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(Color(nsColor: preferences.palette.accentText), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                            .padding(10)
+                            .allowsHitTesting(false).accessibilityHidden(true)
+                    }
                     if let toast = session.toast {
-                        VStack { Spacer(); Text(toast).font(.system(size: 12)).padding(.horizontal, 14).padding(.vertical, 9).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8)).padding(.bottom, 18) }
-                            .allowsHitTesting(false)
+                        VStack {
+                            Spacer()
+                            Text(toast).font(.system(size: 12)).lineLimit(2).truncationMode(.middle)
+                                .padding(.horizontal, 12).padding(.vertical, 7)
+                                .background(Color.rimvaSurface, in: RoundedRectangle(cornerRadius: 6))
+                                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color(nsColor: preferences.palette.separator), lineWidth: 0.5))
+                                .padding(.horizontal, 24)
+                                .padding(.bottom, session.image != nil && !session.historyShown ? 48 : 18)
+                        }.allowsHitTesting(false)
                     }
                 }
             }
@@ -323,14 +404,7 @@ struct EditorView: View {
             .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
-        .onDrop(of: [UTType.fileURL.identifier], isTargeted: nil) { providers in
-            guard let provider = providers.first else { return false }
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                guard let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
-                DispatchQueue.main.async { controller.importImage(url) }
-            }
-            return true
-        }
+        .onDrop(of: ImageInput.dropTypes, isTargeted: $dropTargeted, perform: controller.importDrop)
     }
     private var toolbar: some View {
         HStack(spacing: EditorToolbarMetrics.itemSpacing) {
@@ -340,7 +414,7 @@ struct EditorView: View {
                     IconButton(title: tool.title, symbol: tool.symbol, shortcut: tool.shortcut.uppercased(), active: session.tool == tool,
                                enabled: tool != .selectText || TextSelectionOverlay.isSupported) { session.selectTool(tool) }
                 }
-            }.disabled(session.image == nil || session.historyShown)
+            }.disabled(!session.canEditImage)
             divider
             IconButton(title: L("撤销"), symbol: "arrow.uturn.backward", shortcut: "⌘Z", action: session.undo).disabled(!session.canUndo || session.historyShown)
             IconButton(title: L("重做"), symbol: "arrow.uturn.forward", shortcut: "⇧⌘Z", action: session.redo).disabled(!session.canRedo || session.historyShown)
@@ -364,31 +438,34 @@ struct EditorView: View {
             }
             IconButton(title: L("截图入口"), symbol: "viewfinder", action: controller.showCaptureLauncher)
             IconButton(title: L("设置"), symbol: "slider.horizontal.3", shortcut: "⌘,", action: controller.showSettings)
-            IconButton(title: L("保存"), symbol: "square.and.arrow.down", shortcut: "⌘S", action: controller.saveImage).disabled(session.image == nil || session.historyShown)
+            IconButton(title: session.saving == nil ? L("保存") : L("正在保存…"), symbol: "square.and.arrow.down", shortcut: "⌘S",
+                       busy: session.saving != nil, action: controller.saveImage).disabled(!session.canEditImage)
                 .contextMenu {
-                    Button(L("另存为…"), action: controller.saveImageAs)
+                    Button(L("另存为…"), action: controller.saveImageAs).disabled(!session.canEditImage)
                     Button(L("在访达中显示"), action: controller.revealSavedImage).disabled(session.savedURL == nil)
                 }
             IconButton(title: L("复制文字"), symbol: "text.viewfinder", shortcut: hotKey.combination(for: .copyText)?.label, busy: session.isCopyingText,
-                       action: controller.copyText).disabled(session.image == nil || session.historyShown)
-            CopyImageButton(optionHeld: session.optionHeld, primary: true,
+                       action: controller.copyText).disabled(!session.canEditImage)
+            CopyImageButton(optionHeld: session.optionHeld, primary: true, busy: session.copyingImage == .editor,
                             shortcut: hotKey.combination(for: session.optionHeld ? .copyCompressed : .copyImage)?.label,
                             copy: controller.copyImage)
-                .disabled(session.image == nil || session.historyShown)
+                .disabled(!session.canEditImage)
         }.padding(.horizontal, EditorToolbarMetrics.horizontalInset).frame(height: EditorToolbarMetrics.height).background(Color.rimvaSurface)
     }
     private var divider: some View { Rectangle().fill(Color(nsColor: preferences.palette.separator)).frame(width: 1, height: 14).padding(.horizontal, 4) }
     private var viewportControls: some View {
         HStack(spacing: 1) {
-            Text("\(Int(session.outputSize.width)) × \(Int(session.outputSize.height)) px")
+            Text(verbatim: "\(Int(session.outputSize.width)) × \(Int(session.outputSize.height)) px")
                 .monospacedDigit().lineLimit(1).padding(.horizontal, 7)
                 .help(L("输出尺寸；复制和保存使用当前成图"))
-            IconButton(title: L("缩小"), symbol: "minus.magnifyingglass") { session.zoom = max(0.05, session.displayedZoom / 1.25) }
+            IconButton(title: L("缩小"), symbol: "minus.magnifyingglass", shortcut: "⌘−",
+                       enabled: session.displayedZoom > 0.01) { session.zoomBy(1 / 1.25) }
             Text("\(Int((session.displayedZoom * 100).rounded()))%")
-                .monospacedDigit().frame(minWidth: 35)
-            IconButton(title: L("放大"), symbol: "plus.magnifyingglass") { session.zoom = min(8, max(0.05, session.displayedZoom * 1.25)) }
-            IconButton(title: L("实际尺寸"), symbol: "1.magnifyingglass") { session.zoom = 1 }
-            IconButton(title: L("适应窗口"), symbol: "arrow.down.right.and.arrow.up.left") { session.zoom = nil }
+                .monospacedDigit().frame(width: 37)
+            IconButton(title: L("放大"), symbol: "plus.magnifyingglass", shortcut: "⌘+",
+                       enabled: session.displayedZoom < 8) { session.zoomBy(1.25) }
+            IconButton(title: L("实际尺寸"), symbol: "1.magnifyingglass", shortcut: "⌘1", active: session.zoom == 1) { session.zoom = 1 }
+            IconButton(title: L("适应窗口"), symbol: "arrow.down.right.and.arrow.up.left", shortcut: "⌘0", active: session.zoom == nil) { session.zoom = nil }
         }
         .font(.system(size: 11))
         .padding(.horizontal, 4)
@@ -399,9 +476,13 @@ struct EditorView: View {
         Group {
             if session.tool == .crop {
                 HStack(spacing: 10) {
-                    if let crop = session.pendingCrop { Text("\(Int(crop.width)) × \(Int(crop.height)) px").monospacedDigit().foregroundStyle(.secondary) }
+                    if let crop = session.pendingCrop {
+                        Text(verbatim: "\(Int(crop.width)) × \(Int(crop.height)) px")
+                            .monospacedDigit().foregroundStyle(Color(nsColor: preferences.palette.secondary)).frame(width: 120)
+                    }
                     Button(L("取消")) { session.selectTool(.select) }.buttonStyle(ThemedActionStyle())
                     Button(L("应用"), action: session.applyCrop).buttonStyle(ThemedActionStyle(prominent: true))
+                        .disabled(!session.canApplyCrop).help(L("按回车应用裁剪"))
                 }
                 .font(.system(size: 12))
                 .padding(.horizontal, 8)
@@ -409,15 +490,24 @@ struct EditorView: View {
                 .background(Color.rimvaSurface, in: RoundedRectangle(cornerRadius: 6))
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: preferences.palette.separator), lineWidth: 1))
             } else if session.tool == .selectText {
+                let state = session.textSelectionState
                 HStack(spacing: 8) {
-                    ProgressView().controlSize(.mini).opacity(session.textSelectionLoading ? 1 : 0)
-                        .frame(width: 14, height: 14)
-                        .accessibilityHidden(!session.textSelectionLoading)
-                    Text(session.textSelectionLoading ? L("正在识别文字…") : L("拖选文字，按 ⌘C 复制"))
+                    Group {
+                        if state == .loading || state == .idle { ProgressView().controlSize(.mini) }
+                        else { Image(systemName: state.canRetry ? "exclamationmark.circle" : "text.cursor") }
+                    }
+                    .frame(width: 14, height: 14).accessibilityHidden(true)
+                    Text(state.message)
                         .foregroundStyle(Color(nsColor: preferences.palette.secondary))
                         .lineLimit(1).frame(width: textSelectionHelpWidth, alignment: .leading)
-                    Button(L("复制文字"), action: controller.copySelectedText).buttonStyle(ThemedActionStyle())
-                        .disabled(session.selectedText.isEmpty)
+                    Button {
+                        if state.canRetry { session.textSelectionState = .idle }
+                        else { controller.copySelectedText() }
+                    } label: {
+                        Text(state.canRetry ? L("重试") : L("复制文字")).frame(minWidth: 60)
+                    }
+                    .buttonStyle(ThemedActionStyle())
+                    .disabled(!state.canRetry && session.selectedText.isEmpty)
                     Button(L("完成")) { session.selectTool(.select) }.buttonStyle(ThemedActionStyle())
                 }
                 .font(.system(size: 12))
@@ -431,17 +521,21 @@ struct EditorView: View {
     }
     private var textSelectionHelpWidth: CGFloat {
         // Keep Copy and Done stationary while analysis and selection change.
-        [L("正在识别文字…"), L("拖选文字，按 ⌘C 复制")].map {
-            ceil(($0 as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12)]).width)
+        EditorSession.TextSelectionState.allCases.map {
+            ceil(($0.message as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12)]).width)
         }.max() ?? 0
     }
     private var emptyState: some View {
-        VStack(spacing: 18) {
-            Image(systemName: "viewfinder").font(.system(size: 38, weight: .ultraLight)).foregroundStyle(.secondary)
-            Text(L("截取画面，留住重点")).font(.system(size: 18, weight: .medium))
-            HStack(spacing: 12) {
+        VStack(spacing: 16) {
+            Image(systemName: "photo.on.rectangle").font(.system(size: 32, weight: .light))
+                .foregroundStyle(Color(nsColor: preferences.palette.accentText)).accessibilityHidden(true)
+            Text(dropTargeted ? L("松开以打开图片") : L("拖入图片或按 ⌘V 粘贴"))
+                .font(.system(size: 14, weight: .medium))
+            HStack(spacing: 8) {
                 Button(L("开始截图"), action: controller.showCaptureLauncher).buttonStyle(ThemedActionStyle(prominent: true))
+                    .help(hotKey.combination(for: .launcher)?.label ?? L("截图入口"))
                 Button(L("导入图片…"), action: controller.chooseImage).buttonStyle(ThemedActionStyle())
+                    .help("⌘O")
             }.controlSize(.regular)
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -502,6 +596,8 @@ struct BackgroundPanel: View {
         .tint(Color(nsColor: preferences.palette.accentText))
         .background(Color(nsColor: preferences.palette.background))
         .onAppear { previewAppearance = preferences.renderAppearance }
+        .onChange(of: previewAppearance) { _, appearance in session.backgroundPreview = appearance }
+        .onDisappear { session.backgroundPreview = nil }
     }
 
 }

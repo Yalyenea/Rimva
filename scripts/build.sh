@@ -2,14 +2,15 @@
 set -euo pipefail
 cd "${0:A:h:h}"
 configuration="${1:-debug}"
-architecture="${2:-native}"
+if (( $# > 1 )) || [[ "$configuration" != debug && "$configuration" != release ]]; then
+    print -u2 '用法：zsh scripts/build.sh [debug|release]'
+    exit 1
+fi
 app_path="$PWD/.tmp/Rimva.app"
-build_arguments=(--configuration "$configuration" --scratch-path .tmp/swift-build)
-case "$architecture" in
-    native) ;;
-    universal) build_arguments+=(--arch arm64 --arch x86_64) ;;
-    *) print -u2 '构建架构必须是 native 或 universal。'; exit 1 ;;
-esac
+build_arguments=(--configuration "$configuration" --arch arm64 --scratch-path .tmp/swift-build)
+if [[ "$configuration" == release ]]; then
+    build_arguments+=(-debug-info-format none)
+fi
 case "${RIMVA_SIGNING_MODE:-certificate}" in
     certificate)
         signing_identity="${RIMVA_CODESIGN_IDENTITY:-}"
@@ -40,9 +41,20 @@ swift build "${build_arguments[@]}"
 binary_dir="$(swift build "${build_arguments[@]}" --show-bin-path)"
 mkdir -p "$app_path/Contents/MacOS"
 mkdir -p "$app_path/Contents/Resources"
-cp "$binary_dir/Rimva" "$app_path/Contents/MacOS/Rimva"
+executable="$app_path/Contents/MacOS/Rimva"
+cp "$binary_dir/Rimva" "$executable"
 install -m 755 scripts/rimva "$app_path/Contents/Resources/rimva"
-cp -R "$binary_dir/Rimva_RimvaCore.bundle" "$app_path/Contents/Resources/"
+if [[ "$configuration" == release ]]; then
+    # SwiftPM can embed the developer's Xcode directory even without debug info.
+    # Keep the system and loader-relative search paths for the packaged app.
+    xcrun otool -l "$executable" |
+        sed -nE 's|^[[:space:]]*path (/.+\.xctoolchain/usr/lib/swift[^/]*/macosx) \(offset [[:digit:]]+\)$|\1|p' |
+        sort -u | while IFS= read -r rpath; do
+            xcrun install_name_tool -delete_rpath "$rpath" "$executable"
+        done
+fi
+# Mirror the generated bundle so removed or renamed presets cannot survive an update.
+rsync -a --delete "$binary_dir/Rimva_RimvaCore.bundle/" "$app_path/Contents/Resources/Rimva_RimvaCore.bundle/"
 # Xcode's shared icon compiler can retain another project's working directory.
 xcrun actool "$PWD/Sources/AppIcon.icon" --compile "$app_path/Contents/Resources" \
     --app-icon AppIcon --include-all-app-icons --platform macosx --target-device mac \
@@ -54,5 +66,5 @@ for language in en zh-Hans; do
 done
 cp Sources/Info.plist "$app_path/Contents/Info.plist"
 codesign --force --sign "$signing_identity" --timestamp=none --identifier com.yfff.Rimva "$app_path"
-codesign --verify --deep --strict "$app_path"
+zsh scripts/verify.sh "$app_path"
 echo "$app_path"

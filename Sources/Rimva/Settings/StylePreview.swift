@@ -7,6 +7,7 @@ struct StylePreview: NSViewRepresentable {
     var style: RimvaCore.BackgroundStyle
     var appearance: RenderAppearance
     @Binding var error: String?
+    @ObservedObject private var library = BackgroundLibrary.shared
 
     func makeNSView(context: Context) -> StylePreviewView {
         let view = StylePreviewView()
@@ -34,14 +35,9 @@ final class StylePreviewView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard let image = source, let context = NSGraphicsContext.current?.cgContext else { return }
-        var previewStyle = style
-        // Previewing the moon slot must show its assignment even while automatic switching is off.
-        previewStyle.followsAppearance = true
-        let size = RimvaCore.ImageRenderer.outputSize(image: image, state: EditState(), style: previewStyle)
-        guard size.width > 0, size.height > 0 else {
-            report(L("留白或圆角数值无效。"))
-            return
-        }
+        let size: CGSize
+        do { size = try RimvaCore.ImageRenderer.layout(image: image, state: EditState(), style: style).size }
+        catch { report(error.localizedDescription); return }
         let available = bounds.insetBy(dx: 14, dy: 14)
         let scale = min(available.width / size.width, available.height / size.height)
         guard scale > 0 else { return }
@@ -50,7 +46,7 @@ final class StylePreviewView: NSView {
         context.translateBy(x: bounds.midX - size.width * scale / 2, y: bounds.midY - size.height * scale / 2)
         context.scaleBy(x: scale, y: scale)
         do {
-            try RimvaCore.ImageRenderer.draw(image: image, state: EditState(), style: previewStyle, appearance: renderAppearance, in: context)
+            try RimvaCore.ImageRenderer.draw(image: image, state: EditState(), style: style, appearance: renderAppearance, in: context)
             report(nil)
         } catch { report(error.localizedDescription) }
     }

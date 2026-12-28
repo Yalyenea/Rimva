@@ -55,11 +55,47 @@ enum EditorTool: String, CaseIterable, Identifiable {
 
 @MainActor
 final class EditorSession: ObservableObject {
-    private struct Snapshot: Equatable {
+    enum CopyTarget: Equatable { case editor, history(UUID) }
+    enum TextSelectionState: CaseIterable {
+        case idle, loading, ready, empty, failed
+
+        var message: String {
+            switch self {
+            case .idle, .loading: L("正在识别文字…")
+            case .ready: L("拖选文字，按 ⌘C 复制")
+            case .empty: L("未识别到文字")
+            case .failed: L("文字识别失败，请重试。")
+            }
+        }
+        var canRetry: Bool { self == .empty || self == .failed }
+    }
+    fileprivate struct Snapshot: Equatable {
         var state: EditState
         var style: BackgroundStyle
         var backgroundHidden: Bool
+
+        var effectiveStyle: BackgroundStyle {
+            var result = style
+            if backgroundHidden { result.enabled = false }
+            return result
+        }
     }
+    // Keep the exact submitted edits, even if the user undoes them while a write is in flight.
+    // The completion record must never retain the source image.
+    struct Output {
+        fileprivate let documentID: UUID
+        fileprivate let snapshot: Snapshot
+        fileprivate let appearance: RenderAppearance
+
+        fileprivate var background: BackgroundFill? {
+            let style = snapshot.effectiveStyle
+            return style.enabled ? style.fill(for: appearance) : nil
+        }
+        func render(_ image: CGImage) throws -> CGImage {
+            try ImageRenderer.render(image: image, state: snapshot.state, style: snapshot.effectiveStyle, appearance: appearance)
+        }
+    }
+    private var documentID = UUID()
     private(set) var revision: UInt64 = 0
     @Published private(set) var image: CGImage? { didSet { revision &+= 1 } }
     @Published var historyShown = false
@@ -80,18 +116,25 @@ final class EditorSession: ObservableObject {
     }
     @Published var tool: EditorTool = .select
     @Published var backgroundShown = false
+    @Published var backgroundPreview: RenderAppearance?
     @Published var selectedID: UUID?
     @Published var pendingCrop: CGRect?
     @Published var colorHex = "#EB6F92"
     @Published var lineWidth: Double = 6
     @Published var fontSize: Double = 32
     @Published var toast: String?
+    @Published var renderError: String?
+    @Published var saving: UUID?
+    @Published var copyingImage: CopyTarget?
     @Published var isCopyingText = false
-    @Published var textSelectionLoading = false
+    @Published var textSelectionState = TextSelectionState.idle
     @Published var selectedText = ""
     // nil fits the window; a value is displayed pixels divided by source pixels.
-    @Published var zoom: CGFloat?
+    @Published var zoom: CGFloat? { didSet { if zoom == nil { pan = .zero } } }
     @Published var displayedZoom: CGFloat = 1
+    // Store the offset in image pixels to preserve the viewport while the
+    // canvas is recreated for history or a language change.
+    var pan = CGPoint.zero
     @Published private(set) var savedURL: URL?
     @Published private(set) var clipboardIsStale = false
     @Published private(set) var canUndo = false
@@ -99,11 +142,9 @@ final class EditorSession: ObservableObject {
     private var past: [Snapshot] = []
     private var future: [Snapshot] = []
     private var toastTask: Task<Void, Never>?
-    private var savedSnapshot: Snapshot?
-    private var copiedSnapshot: Snapshot?
+    private var savedOutput: Output?
+    private var copiedOutput: Output?
     private var loadedSnapshot: Snapshot?
-    private var savedBackgroundPath: String?
-    private var copiedBackgroundPath: String?
     private var interaction: Snapshot?
     private var styleSubscription: AnyCancellable?
     var finishEditing: (() -> Void)?
@@ -121,31 +162,38 @@ final class EditorSession: ObservableObject {
     }
 
     private var snapshot: Snapshot { Snapshot(state: state, style: style, backgroundHidden: backgroundHidden) }
-    var effectiveStyle: BackgroundStyle {
-        // The document override must never change the shared style or its saved default.
-        var result = style
-        if backgroundHidden { result.enabled = false }
-        return result
+    var effectiveStyle: BackgroundStyle { snapshot.effectiveStyle }
+    var output: Output {
+        Output(documentID: documentID, snapshot: snapshot, appearance: Preferences.shared.renderAppearance)
     }
-    private var renderedBackgroundPath: String? {
-        let style = effectiveStyle
-        return style.enabled && style.source == .image ? style.imagePath(for: Preferences.shared.renderAppearance) : nil
+    private func matches(_ previous: Output) -> Bool {
+        snapshot == previous.snapshot && previous.background == output.background
     }
-    var hasUnsavedChanges: Bool { image != nil && (snapshot != savedSnapshot || renderedBackgroundPath != savedBackgroundPath) }
+    var hasUnsavedChanges: Bool { image != nil && savedOutput.map(matches) != true }
     var hasEdits: Bool { image != nil && snapshot != loadedSnapshot }
     var isInteracting: Bool { interaction != nil }
+    var canEditImage: Bool { image != nil && !historyShown && renderError == nil }
 
     var selected: Annotation? { state.annotations.first { $0.id == selectedID } }
+    var nextNumber: Int { (state.annotations.lazy.filter { $0.kind == .number }.map(\.number).max() ?? 0) + 1 }
     var outputSize: CGSize { guard let image else { return .zero }; return ImageRenderer.outputSize(image: image, state: state, style: effectiveStyle) }
+    var canApplyCrop: Bool {
+        guard let pendingCrop else { return false }
+        return pendingCrop.width >= 2 && pendingCrop.height >= 2
+    }
     private var sourceRect: CGRect? {
         image.map { ImageRenderer.sourceRect(image: $0, state: state, style: effectiveStyle) }
     }
     private var hasFullCropSelection: Bool { tool == .crop && pendingCrop != nil && pendingCrop == sourceRect }
 
     func load(_ image: CGImage, windowBounds: CGRect? = nil) {
-        isCopyingText = false; textSelectionLoading = false; selectedText = ""
+        saving = nil; copyingImage = nil; renderError = nil
+        isCopyingText = false; textSelectionState = .idle; selectedText = ""
         historyShown = false
         captureID = nil
+        backgroundShown = false
+        backgroundPreview = nil
+        documentID = UUID()
         self.image = image
         backgroundHidden = false
         style = Preferences.shared.defaultStyle
@@ -154,8 +202,8 @@ final class EditorSession: ObservableObject {
         selectedID = nil
         pendingCrop = nil
         zoom = nil
-        savedURL = nil; savedSnapshot = nil; copiedSnapshot = nil; clipboardIsStale = false
-        savedBackgroundPath = nil; copiedBackgroundPath = nil
+        displayedZoom = 1
+        savedURL = nil; savedOutput = nil; copiedOutput = nil; clipboardIsStale = false
         toastTask?.cancel(); toast = nil
         interaction = nil
         past.removeAll(); future.removeAll(); updateHistory()
@@ -163,15 +211,17 @@ final class EditorSession: ObservableObject {
     }
 
     func releaseImage() {
+        saving = nil; copyingImage = nil; renderError = nil
         tool = .select
-        isCopyingText = false; textSelectionLoading = false; selectedText = ""
+        isCopyingText = false; textSelectionState = .idle; selectedText = ""
         historyShown = false
         captureID = nil
         backgroundShown = false
+        backgroundPreview = nil
         backgroundHidden = false
         image = nil; state = EditState(); selectedID = nil; pendingCrop = nil
-        savedURL = nil; savedSnapshot = nil; copiedSnapshot = nil; clipboardIsStale = false; interaction = nil
-        savedBackgroundPath = nil; copiedBackgroundPath = nil
+        zoom = nil
+        savedURL = nil; savedOutput = nil; copiedOutput = nil; clipboardIsStale = false; interaction = nil
         loadedSnapshot = nil
         toastTask?.cancel(); toast = nil
         past.removeAll(); future.removeAll(); updateHistory()
@@ -194,10 +244,21 @@ final class EditorSession: ObservableObject {
         if past.count > 60 { past.removeFirst() }
         future.removeAll(); updateHistory()
     }
-    func markSaved(to url: URL) { savedSnapshot = snapshot; savedBackgroundPath = renderedBackgroundPath; savedURL = url }
-    func markCopied() { copiedSnapshot = snapshot; copiedBackgroundPath = renderedBackgroundPath; clipboardIsStale = false }
+    @discardableResult func markSaved(to url: URL, from request: Output? = nil) -> Bool {
+        let saved = request ?? output
+        guard image != nil, saved.documentID == documentID else { return false }
+        savedOutput = saved
+        savedURL = url
+        return matches(saved)
+    }
+    func markCopied(from request: Output? = nil) {
+        let copied = request ?? output
+        guard image != nil, copied.documentID == documentID else { return }
+        copiedOutput = copied
+        refreshClipboardStatus()
+    }
     func refreshClipboardStatus() {
-        let stale = copiedSnapshot.map { $0 != snapshot || copiedBackgroundPath != renderedBackgroundPath } ?? false
+        let stale = copiedOutput.map { !matches($0) } ?? false
         if clipboardIsStale != stale { clipboardIsStale = stale }
     }
     private func updateHistory() {
@@ -208,11 +269,11 @@ final class EditorSession: ObservableObject {
     func undo() { finishEditing?(); endInteraction(); guard let value = past.popLast() else { return }; future.append(snapshot); restore(value) }
     func redo() { finishEditing?(); endInteraction(); guard let value = future.popLast() else { return }; past.append(snapshot); restore(value) }
     private func restore(_ value: Snapshot) {
-        let refreshCrop = backgroundHidden != value.backgroundHidden && hasFullCropSelection
+        let oldSource = sourceRect
         state = value.state
         style = value.style
         backgroundHidden = value.backgroundHidden
-        if refreshCrop { pendingCrop = sourceRect }
+        if tool == .crop, oldSource != sourceRect { pendingCrop = sourceRect }
         selectedID = nil
         updateHistory()
     }
@@ -235,11 +296,27 @@ final class EditorSession: ObservableObject {
         guard let index = state.annotations.firstIndex(where: { $0.id == selectedID }) else { return }
         var next = state.annotations[index]; update(&next)
         guard next != state.annotations[index] else { return }
+        if next.kind == .text, next.fontSize != state.annotations[index].fontSize, let sourceRect {
+            next.fitText(in: sourceRect)
+        }
         checkpoint(); state.annotations[index] = next
+    }
+    func duplicateSelected() {
+        finishEditing?()
+        guard let selected, let sourceRect else { return }
+        let offset = CGSize(width: selected.rect.maxX + 16 <= sourceRect.maxX ? 16 : -16,
+                            height: selected.rect.maxY + 16 <= sourceRect.maxY ? 16 : -16)
+        var copy = selected.moved(by: selected.rect.clampedTranslation(offset, inside: sourceRect))
+        copy.id = UUID()
+        if copy.kind == .number { copy.number = nextNumber }
+        checkpoint()
+        state.annotations.append(copy)
+        selectedID = copy.id
+        tool = .select
     }
     func deleteSelected() {
         finishEditing?()
-        guard let selectedID else { return }
+        guard let selectedID, selected != nil else { return }
         checkpoint(); state.annotations.removeAll { $0.id == selectedID }; self.selectedID = nil
     }
     func selectTool(_ value: EditorTool) {
@@ -249,19 +326,42 @@ final class EditorSession: ObservableObject {
         }
         finishEditing?()
         tool = value == .selectText && tool == .selectText ? .select : value
+        textSelectionState = .idle
         selectedText = ""
         if value != .select { selectedID = nil }
         pendingCrop = value == .crop ? sourceRect : nil
     }
     func applyCrop() {
-        guard let sourceRect, let pendingCrop, pendingCrop.width >= 2, pendingCrop.height >= 2 else { return }
-        if pendingCrop.integral == sourceRect {
-            self.pendingCrop = nil; tool = .select; return
+        guard let sourceRect, let pendingCrop, canApplyCrop else { return }
+        let crop = pendingCrop.integral.intersection(sourceRect)
+        guard crop.width >= 2, crop.height >= 2 else { return }
+        if crop != sourceRect {
+            checkpoint()
+            state.crop = crop
+            zoom = nil
         }
-        checkpoint(); state.crop = pendingCrop.integral; self.pendingCrop = nil; tool = .select
+        self.pendingCrop = nil
+        tool = .select
+    }
+
+    static func clampedZoom(_ value: CGFloat) -> CGFloat { min(8, max(0.01, value)) }
+    func zoomBy(_ factor: CGFloat) { zoom = Self.clampedZoom((zoom ?? displayedZoom) * factor) }
+
+    func nudge(by proposed: CGSize, repeating: Bool) {
+        guard let sourceRect else { return }
+        if tool == .crop, let crop = pendingCrop {
+            let delta = crop.clampedTranslation(proposed, inside: sourceRect)
+            pendingCrop = crop.offsetBy(dx: delta.width, dy: delta.height)
+        } else if let selected, let index = state.annotations.firstIndex(where: { $0.id == selected.id }) {
+            let delta = selected.rect.clampedTranslation(proposed, inside: sourceRect)
+            guard delta != .zero else { return }
+            if !repeating || !canUndo || canRedo { checkpoint() }
+            state.annotations[index] = selected.moved(by: delta)
+        }
     }
     func notify(_ message: String) {
         toastTask?.cancel(); toast = message
+        CaptureFeedback.announce(message)
         toastTask = Task { try? await Task.sleep(for: .seconds(2.4)); guard !Task.isCancelled else { return }; toast = nil }
     }
 }

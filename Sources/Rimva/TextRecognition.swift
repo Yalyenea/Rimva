@@ -45,6 +45,8 @@ enum TextRecognition {
         var fragments: [Fragment] = []
         let bandHeight = 1_536
         let overlap = 256
+        let seamMargin = CGFloat(overlap / 2)
+        var previousEdge: [Int] = []
         for start in stride(from: 0, to: image.height, by: bandHeight) {
             try Task.checkCancellation()
             let bandIndex = start / bandHeight
@@ -80,25 +82,31 @@ enum TextRecognition {
                                       y: CGFloat(top) + (1 - bounds.maxY) * CGFloat(band.height),
                                       width: bounds.width * CGFloat(band.width),
                                       height: bounds.height * CGFloat(band.height))
-                    // Each line belongs to one non-overlapping core, even when it appears
-                    // in both neighboring bands. Identical lines at different positions survive.
-                    guard rect.midY >= CGFloat(start), rect.midY < CGFloat(end) else { return nil }
+                    // Keep a narrow overlap so a shifted bounding box cannot fall
+                    // outside both bands, but exclude text clipped by their edges.
+                    guard rect.midY >= CGFloat(start) - seamMargin,
+                          bottom == image.height || rect.midY < CGFloat(end) + seamMargin else { return nil }
                     let margin = min(rect.minY - CGFloat(top), CGFloat(bottom) - rect.maxY)
                     return Fragment(text: candidate.string, rect: rect, band: bandIndex,
                                     confidence: candidate.confidence, verticalMargin: margin)
                 }
             }
+            var nextEdge: [Int] = []
             for fragment in bandFragments {
-                if let index = fragments.firstIndex(where: { sameSeamLine($0, fragment) }) {
+                if fragment.rect.midY < CGFloat(start + overlap),
+                   let index = previousEdge.first(where: { sameSeamLine(fragments[$0], fragment) }) {
                     // Prefer the recognition with higher confidence (or more surrounding band context)
                     // so a misread seam fragment never overrides or duplicates the cleaner pass.
                     if isBetterFragment(fragment, than: fragments[index]) {
                         fragments[index] = fragment
                     }
                 } else {
+                    if fragment.rect.midY >= CGFloat(end - overlap) { nextEdge.append(fragments.count) }
                     fragments.append(fragment)
                 }
             }
+            if bottom == image.height { break }
+            previousEdge = nextEdge
         }
         try Task.checkCancellation()
         return lines(from: fragments)
