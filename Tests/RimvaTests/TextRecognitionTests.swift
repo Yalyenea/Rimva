@@ -58,6 +58,28 @@ final class TextRecognitionTests: XCTestCase {
         ])
     }
 
+    func testBandSeamHandlesSplitAndWholeLinesInEitherOrder() {
+        func fragment(_ text: String, _ x: Int, _ width: Int, band: Int, y: Int = 1525,
+                      confidence: Float = 1) -> TextRecognition.Fragment {
+            .init(text: text, rect: CGRect(x: x, y: y, width: width, height: 16), band: band,
+                  confidence: confidence, verticalMargin: 240)
+        }
+        for first in [0, 1] {
+            let pieces = [fragment("Repeated", 32, 76, band: first),
+                          fragment("screenshot line", 118, 144, band: first)]
+            let whole = fragment("Repeated screenshot line", 32, 230, band: 1 - first, y: 1526)
+            let beside = fragment("screenshot line", 400, 144, band: first)
+            let below = fragment("Repeated screenshot line", 32, 230, band: first, y: 1550)
+            let candidates = first == 0 ? pieces + [whole] : [whole] + pieces
+            let result = TextRecognition.mergedSeam(candidates + [beside, below])
+            XCTAssertEqual(result.map(\.rect).sorted { $0.minY < $1.minY }, [beside.rect, whole.rect, below.rect])
+
+            let misread = fragment("Repeated screenshot l1ne", 32, 230, band: 1 - first, confidence: 0.5)
+            let split = TextRecognition.mergedSeam([misread] + pieces).sorted { $0.rect.minX < $1.rect.minX }
+            XCTAssertEqual(split.map(\.text), ["Repeated", "screenshot line"])
+        }
+    }
+
     func testCancelledTaskDoesNotRecognize() async throws {
         let input = try image(lines: [("Cancelled text", 30)])
         let task = Task {
