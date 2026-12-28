@@ -33,7 +33,7 @@ enum TextRecognition {
         }
     }
 
-    private struct Fragment {
+    struct Fragment {
         let text: String
         let rect: CGRect
         let band: Int
@@ -46,7 +46,7 @@ enum TextRecognition {
         let bandHeight = 1_536
         let overlap = 256
         let seamMargin = CGFloat(overlap / 2)
-        var previousEdge: [Int] = []
+        var seam: [Fragment] = []
         for start in stride(from: 0, to: image.height, by: bandHeight) {
             try Task.checkCancellation()
             let bandIndex = start / bandHeight
@@ -91,30 +91,37 @@ enum TextRecognition {
                                     confidence: candidate.confidence, verticalMargin: margin)
                 }
             }
-            var nextEdge: [Int] = []
+            var nextEdge: [Fragment] = []
             for fragment in bandFragments {
-                if fragment.rect.midY < CGFloat(start + overlap),
-                   let index = previousEdge.first(where: { sameSeamLine(fragments[$0], fragment) }) {
-                    // Prefer the recognition with higher confidence (or more surrounding band context)
-                    // so a misread seam fragment never overrides or duplicates the cleaner pass.
-                    if isBetterFragment(fragment, than: fragments[index]) {
-                        fragments[index] = fragment
-                    }
+                if start > 0, fragment.rect.midY < CGFloat(start + overlap) {
+                    seam.append(fragment)
+                } else if bottom < image.height, fragment.rect.midY >= CGFloat(end - overlap) {
+                    nextEdge.append(fragment)
                 } else {
-                    if fragment.rect.midY >= CGFloat(end - overlap) { nextEdge.append(fragments.count) }
                     fragments.append(fragment)
                 }
             }
+            fragments.append(contentsOf: mergedSeam(seam))
             if bottom == image.height { break }
-            previousEdge = nextEdge
+            seam = nextEdge
         }
         try Task.checkCancellation()
         return lines(from: fragments)
     }
 
-    /// Vision can shift a seam-crossing bounding box slightly between neighboring bands,
-    /// placing the same line on both sides of the core boundary and sometimes producing
-    /// different text. Deduplicate by spatial overlap across different bands only.
+    // Vision can return one line in one band and several pieces in the next.
+    // Rank both sides before accepting any piece so a whole line can exclude
+    // every overlapping alternative, regardless of the order of the bands.
+    static func mergedSeam(_ candidates: [Fragment]) -> [Fragment] {
+        var accepted: [Fragment] = []
+        for candidate in candidates.sorted(by: isBetterFragment) {
+            if !accepted.contains(where: { sameSeamLine($0, candidate) }) {
+                accepted.append(candidate)
+            }
+        }
+        return accepted
+    }
+
     private static func sameSeamLine(_ lhs: Fragment, _ rhs: Fragment) -> Bool {
         guard lhs.band != rhs.band else { return false }
         let intersection = lhs.rect.intersection(rhs.rect)
@@ -127,7 +134,10 @@ enum TextRecognition {
         if candidate.confidence != existing.confidence {
             return candidate.confidence > existing.confidence
         }
-        return candidate.verticalMargin > existing.verticalMargin
+        if candidate.verticalMargin != existing.verticalMargin {
+            return candidate.verticalMargin > existing.verticalMargin
+        }
+        return candidate.rect.width > existing.rect.width
     }
 
     private static func lines(from fragments: [Fragment]) -> String {

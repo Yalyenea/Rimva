@@ -7,6 +7,7 @@ Rimva 0.3.0 adds automatic scrolling, faster long-image editing, and a command-l
 - **Auto-scroll** a long page with `⌃⌥S` → `2`. Select the content, click **Start** and **Auto-scroll**, then move the pointer inside the selection. Move it outside to pause. Automatic scrolling requires Accessibility access.
 - **Edit precisely** with `⌘1` for actual pixels, `⌘0` to fit the window, and `⌘D` to duplicate an annotation. Use the arrow keys to nudge an annotation or crop. Hold Option for 10-pixel steps.
 - **Find a capture** by filename or date with `⌘F` in capture history. Locate the original or saved image in Finder and retry failed writes.
+- Fixed a case where copying text from a long screenshot repeated words at the boundary between recognition regions. Identical lines in different positions are preserved.
 - Choose a separate night background, cancel a GIF export to return to the save dialog, and use the updated app and menu bar icons.
 
 ### Files and performance
@@ -30,6 +31,7 @@ Rimva 0.3.0 新增自动滚动长截屏、截图记录搜索和可选的命令�
 - **自动滚动长截屏**。按 `⌃⌥S` → `2` 框选正文，依次点“开始”和“自动滚动”。将指针移入选区开始，移出暂停。自动滚动需要辅助功能权限。
 - **精细调整**。按 `⌘1` 查看原始像素，`⌘0` 适应窗口，`⌘D` 创建标注副本。方向键移动标注或裁剪框，按住 `⌥` 每次移动 10 像素。
 - **截图记录搜索**。按 `⌘F` 搜索文件名或日期，支持在访达中定位原图和成图。原图写入失败时可重试。
+- 修复长截图识字时接缝处可能重复几个词的问题。不同位置出现的相同文字会分别保留。
 - 可以单独设置夜间背景。取消 GIF 导出后可返回保存面板。应用和菜单栏图标已更新。
 
 #### 文件与性能
