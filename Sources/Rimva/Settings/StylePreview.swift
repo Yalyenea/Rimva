@@ -7,7 +7,7 @@ struct StylePreview: NSViewRepresentable {
     var style: RimvaCore.BackgroundStyle
     var appearance: RenderAppearance
     @Binding var error: String?
-    @ObservedObject private var library = BackgroundLibrary.shared
+    @ObservedObject var library: BackgroundLibrary
 
     func makeNSView(context: Context) -> StylePreviewView {
         let view = StylePreviewView()

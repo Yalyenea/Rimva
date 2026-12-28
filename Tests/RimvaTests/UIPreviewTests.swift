@@ -185,6 +185,11 @@ final class UIPreviewTests: XCTestCase {
         let controller = AppController(hotKey: hotKey, history: history)
         controller.session.load(sample)
         let emptyController = AppController(hotKey: hotKey, history: history)
+        // Bundle.main is the XCTest runner. Preview the version and options from the release plist.
+        let plist = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/Info.plist")
+        let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil)
+        let updates = AppUpdates(info: try XCTUnwrap(info as? [String: Any]))
         let requested = ProcessInfo.processInfo.environment["RIMVA_UI_PREVIEW_THEME"] ?? "rosePine"
         let themes: [AppTheme]
         if requested == "all" { themes = AppTheme.allCases }
@@ -201,12 +206,11 @@ final class UIPreviewTests: XCTestCase {
             return
         }
 
-        // Let the background library decode the generated fixtures before drawing the grid.
-        for _ in 0..<100 {
-            if BackgroundLibrary.shared.images.count == 2 { break }
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        XCTAssertEqual(BackgroundLibrary.shared.images.count, 2)
+        // Other tests may have initialized the shared library before the preview defaults existed.
+        let library = BackgroundLibrary(storage: defaults)
+        try await library.refresh().value
+        XCTAssertEqual(Set(library.images.map(\.url)), [day, night])
+        let settings = SettingsView(preferences: preferences, hotKey: hotKey, updates: updates, library: library)
         var filenames: [String] = []
         for theme in themes {
             preferences.theme = theme
@@ -217,7 +221,7 @@ final class UIPreviewTests: XCTestCase {
                     controller.session.load(sample)
                     let suffix = "\(theme.rawValue)-\(code)-\(appearance.rawValue)"
                     for (name, size, view) in [
-                        ("settings", CGSize(width: 940, height: 1050), AnyView(SettingsView(preferences: preferences, hotKey: hotKey))),
+                        ("settings", CGSize(width: 940, height: 1120), AnyView(settings)),
                         ("editor", CGSize(width: 1008, height: 650), AnyView(EditorView(session: controller.session, controller: controller))),
                         ("background", CGSize(width: 344, height: 560), AnyView(BackgroundPopover(session: controller.session))),
                         ("empty", CGSize(width: 1008, height: 650), AnyView(EditorView(session: emptyController.session, controller: emptyController)))
@@ -264,8 +268,8 @@ final class UIPreviewTests: XCTestCase {
             preferences.language = .english
             preferences.appearance = .light
             let filename = "settings-\(theme.rawValue)-en-compact.png"
-            try await snapshot(AnyView(SettingsView(preferences: preferences, hotKey: hotKey)),
-                               size: CGSize(width: 680, height: 1440), to: output.appendingPathComponent(filename))
+            try await snapshot(AnyView(settings),
+                               size: CGSize(width: 680, height: 1510), to: output.appendingPathComponent(filename))
             filenames.append(filename)
         }
         try filenames.joined(separator: "\n").write(to: output.appendingPathComponent("images.txt"), atomically: true, encoding: .utf8)

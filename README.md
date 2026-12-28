@@ -25,6 +25,18 @@ Requires a Mac with Apple silicon running macOS 14 or later.
 
 4. Open Rimva and allow screen recording in System Settings → Privacy & Security → Screen Recording. You may need to grant access again after an update.
 
+## Updates
+
+If you use 0.3.0 or earlier, quit Rimva and replace it with a [current release](https://github.com/Yalyenea/Rimva/releases/latest) once. In 0.3.1 and later, choose **Check for Updates…** from the menu bar or **Settings → General**.
+
+Choose an update mode in **Settings → General → Updates**.
+
+- **Notify** (default) checks daily and asks before installing.
+- **Auto-install** downloads updates in the background and installs them when you quit. macOS may ask for permission.
+- **Manual** only checks when you ask.
+
+Rimva checks GitHub Releases for a signed feed and verifies downloads before extraction. Update checks don't send screenshots or editing data. The command-line tool doesn't check for updates.
+
 ## Features
 
 - Region, window, full-screen, and scrolling capture with manual or automatic scrolling.
@@ -160,7 +172,7 @@ Rimva applies your saved style and appearance to a PNG or JPEG, even when the ap
 
 ## Development
 
-Development requires a Mac with Apple silicon, macOS 14 or later, and [just](https://github.com/casey/just). The Icon Composer assets require Xcode 26 or later. Rimva uses Swift Package Manager with no third-party dependencies.
+Development requires a Mac with Apple silicon, macOS 14 or later, and [just](https://github.com/casey/just). The Icon Composer assets require Xcode 26 or later. Swift Package Manager downloads the pinned [Sparkle](https://sparkle-project.org/) framework on the first build.
 
 ### Configure a stable signing identity
 
@@ -215,9 +227,9 @@ After migration, grant screen recording access again in System Settings. Keeping
 
 ### GitHub releases
 
-GitHub Actions runs tests on Apple silicon and verifies that the signed app contains only arm64 code. Pushing a tag that matches the version in `Sources/Info.plist`, such as `v0.3.0`, creates a release with `Rimva-<version>-arm64.zip` and `SHA256SUMS`. Release builds use ad hoc signing and are not notarized by Apple.
+GitHub Actions runs tests on Apple silicon and verifies the app and its update helpers are arm64. Increment both `CFBundleShortVersionString` and `CFBundleVersion` in `Sources/Info.plist` and update `.github/release-notes.md`. Pushing a matching tag such as `v0.3.1` publishes `Rimva-<version>-arm64.zip`, `SHA256SUMS` and the signed `appcast.xml`. Public builds are ad hoc signed and not notarized by Apple. Locally signed builds use separate update preferences and require confirmation to install a public build.
 
-Run the Release workflow manually in Actions to produce build artifacts without publishing a release.
+The [Sparkle signing key](https://sparkle-project.org/documentation/#3-segue-for-security-concerns) in the Actions secret `RIMVA_SPARKLE_PRIVATE_KEY` must match `SUPublicEDKey` in the app. Keep a secure backup. A manual Release run on `main` signs and verifies the artifacts without publishing them.
 
 ## Project layout
 

@@ -6,6 +6,8 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject var preferences: Preferences
     @ObservedObject var hotKey: HotKey
+    @ObservedObject var updates: AppUpdates
+    var library = BackgroundLibrary.shared
     var onStyleEditingChanged: (Bool) -> Void = { _ in }
     @State private var previewAppearance: RenderAppearance = .light
     @State private var previewError: String?
@@ -122,6 +124,22 @@ struct SettingsView: View {
                     .help(L("安装后可运行 rimva beautify image.png"))
             }
             if let cliError { errorText(cliError).padding(.top, 6) }
+            settingsRow(L("当前版本")) {
+                if let version = updates.version {
+                    Text("Rimva \(version)").foregroundStyle(Color(nsColor: palette.secondary))
+                }
+                Button(updates.checkTitle, action: updates.checkForUpdates)
+                    .buttonStyle(.plain).foregroundStyle(Color(nsColor: palette.accentText))
+                    .disabled(!updates.canCheck)
+            }
+            settingsRow(L("软件更新")) {
+                ThemedSegments(selection: Binding(get: { updates.mode }, set: updates.setMode),
+                               values: updates.modes) { Text($0.title) }
+                    .frame(width: optionWidth).accessibilityLabel(L("软件更新"))
+                    .help(updates.modes.contains(.automatic)
+                          ? L("每天检查更新。选择自动安装后，更新会在退出 Rimva 时安装。")
+                          : L("本地签名版可每天检查更新，需手动确认安装。"))
+            }
         }
     }
 
@@ -255,14 +273,14 @@ struct SettingsView: View {
     private func style(width: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             heading(L("样式"))
-            StylePreview(style: preferences.defaultStyle, appearance: previewAppearance, error: $previewError)
+            StylePreview(style: preferences.defaultStyle, appearance: previewAppearance, error: $previewError, library: library)
                 .frame(height: min(280, width / 1.6))
                 .background(Color(nsColor: palette.canvas), in: RoundedRectangle(cornerRadius: 5))
                 .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color(nsColor: palette.separator), lineWidth: 0.5))
                 .accessibilityLabel(L("样式预览"))
             BackgroundStyleControls(style: $preferences.defaultStyle, onEditingChanged: onStyleEditingChanged)
             if let previewError { errorText(previewError) }
-            BackgroundBrowser(style: $preferences.defaultStyle, previewAppearance: $previewAppearance)
+            BackgroundBrowser(style: $preferences.defaultStyle, previewAppearance: $previewAppearance, library: library)
                 .disabled(!preferences.defaultStyle.enabled)
         }
     }
