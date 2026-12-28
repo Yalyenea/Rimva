@@ -60,6 +60,15 @@ jobs:
           RIMVA_SIGNING_MODE: adhoc
         run: zsh scripts/build.sh release
 
+      - name: Test bundled resources outside the SwiftPM build tree
+        run: |
+          # Hide the absolute resource path embedded by SwiftPM before exercising the app.
+          mv .tmp/swift-build .tmp/relocated-build
+          cli=.tmp/Rimva.app/Contents/Resources/rimva
+          "$cli" --help
+          "$cli" beautify .github/assets/icon-light.png -o .tmp/preview.png
+          test -s .tmp/preview.png
+
       - name: Verify and package
         env:
           ARTIFACT: ${{ steps.version.outputs.artifact }}

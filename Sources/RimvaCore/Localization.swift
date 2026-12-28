@@ -19,15 +19,18 @@ public extension Notification.Name {
     static let rimvaLanguageChanged = Notification.Name("rimvaLanguageChanged")
 }
 
+extension Bundle {
+    // The app embeds its bundle in Contents/Resources. SwiftPM's generated
+    // accessor only knows the build layout on some toolchains.
+    static let rimvaCore = Bundle.main.url(forResource: "Rimva_RimvaCore", withExtension: "bundle")
+        .map { Bundle(url: $0)! } ?? Bundle.module
+}
+
 public enum L10n {
     private static let lock = NSLock()
     private static var selectedLanguage: AppLanguage = .system
-    // A packaged app keeps resources in Contents/Resources. SwiftPM's command-line
-    // executable and tests resolve their adjacent resources through Bundle.module.
-    private static let resources = Bundle.main.url(forResource: "Rimva_RimvaCore", withExtension: "bundle")
-        .map { Bundle(url: $0)! } ?? Bundle.module
     private static let localizedBundles = ["en", "zh-Hans"].reduce(into: [String: Bundle]()) { bundles, code in
-        guard let bundle = localizedBundle(for: code, in: resources) else {
+        guard let bundle = localizedBundle(for: code, in: .rimvaCore) else {
             preconditionFailure("Missing localization resources for \(code)")
         }
         bundles[code] = bundle
