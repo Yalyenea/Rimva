@@ -52,22 +52,34 @@ final class ScrollingDocumentTests: XCTestCase {
         container.drawsBackground = false
         window.contentView = container
         window.setContentSize(NSSize(width: 317, height: 190))
+        page.autoresizingMask = []
         page.setFrameSize(NSSize(width: 317, height: 905))
         container.documentView = page
         container.layoutSubtreeIfNeeded()
-        let first = try snapshot(container)
+
+        // An offscreen scroll view need not process a wheel event or refresh its
+        // cached layers synchronously. Scroll its clip view, then draw the actual
+        // visible document rect so each sample corresponds to the requested move.
+        func frame(after delta: CGFloat) throws -> CGImage {
+            let clip = container.contentView
+            let proposed = clip.bounds.offsetBy(dx: 0, dy: delta)
+            clip.scroll(to: clip.constrainBoundsRect(proposed).origin)
+            container.reflectScrolledClipView(clip)
+            container.layoutSubtreeIfNeeded()
+            return try snapshot(page, in: container.documentVisibleRect)
+        }
+
+        let first = try frame(after: 0)
         let scale = Int(window.backingScaleFactor)
         XCTAssertEqual(first.height, 190 * scale)
         var stitcher = try ScrollingStitcher(first: first)
-        func scroll(_ amount: Int32) throws -> ScrollingAppendResult {
-            let wheel = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-                                              wheel1: -amount, wheel2: 0, wheel3: 0))
-            container.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: wheel)))
-            container.layoutSubtreeIfNeeded()
-            return try stitcher.append(snapshot(container))
+        func scroll(_ amount: CGFloat) throws -> ScrollingAppendResult {
+            try stitcher.append(frame(after: amount))
         }
         XCTAssertEqual(try scroll(71), .appended(pixels: 71 * scale))
+        XCTAssertEqual(container.documentVisibleRect.minY, 71)
         XCTAssertEqual(try scroll(-32), .noOverlap)
+        XCTAssertEqual(container.documentVisibleRect.minY, 39)
         XCTAssertEqual(try scroll(32), .unchanged)
         for _ in 1...9 { XCTAssertEqual(try scroll(71), .appended(pixels: 71 * scale)) }
         XCTAssertEqual(try scroll(71), .appended(pixels: 5 * scale))
@@ -87,10 +99,9 @@ final class ScrollingDocumentTests: XCTestCase {
         let exportedBytes = try XCTUnwrap(decoded.dataProvider?.data) as Data
         XCTAssertTrue(exportedBytes == expectedBytes, "PNG export must preserve the source pixels")
 
-        // Drive the same AppKit document with the production wheel event. No
-        // system-wide events or Accessibility permission are needed for this test.
-        container.contentView.scroll(to: .zero)
-        var auto = try ScrollingStitcher(first: snapshot(container))
+        // Use the production event's pixel delta without posting input to the desktop.
+        var auto = try ScrollingStitcher(first: frame(after: -page.bounds.height))
+        XCTAssertEqual(container.documentVisibleRect.minY, 0)
         var pace = AutomaticScroll()
         var stopped = false
         for tick in 0..<120 {
@@ -101,9 +112,10 @@ final class ScrollingDocumentTests: XCTestCase {
                 let wheel = try XCTUnwrap(AutomaticScroll.wheelEvent(at: .zero, regionHeight: container.bounds.height, process: getpid()))
                 XCTAssertEqual(wheel.getIntegerValueField(.eventTargetUnixProcessID), Int64(getpid()))
                 XCTAssertEqual(wheel.getIntegerValueField(.eventSourceUserData), AutomaticScroll.eventTag)
-                container.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: wheel)))
-                container.layoutSubtreeIfNeeded()
-                let result = try auto.append(snapshot(container))
+                let event = try XCTUnwrap(NSEvent(cgEvent: wheel))
+                XCTAssertTrue(event.hasPreciseScrollingDeltas)
+                XCTAssertEqual(event.scrollingDeltaY, -47)
+                let result = try auto.append(frame(after: -event.scrollingDeltaY))
                 XCTAssertNotEqual(result, .noOverlap)
             }
             if stopped { break }
@@ -114,9 +126,10 @@ final class ScrollingDocumentTests: XCTestCase {
         XCTAssertTrue(automaticBytes == expectedBytes)
     }
 
-    @MainActor private func snapshot(_ view: NSView) throws -> CGImage {
-        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-        view.cacheDisplay(in: view.bounds, to: bitmap)
+    @MainActor private func snapshot(_ view: NSView, in area: NSRect? = nil) throws -> CGImage {
+        let rect = area ?? view.bounds
+        let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: rect))
+        view.cacheDisplay(in: rect, to: bitmap)
         return try XCTUnwrap(bitmap.cgImage)
     }
 
