@@ -25,6 +25,18 @@
 
 4. 打开 Rimva，在“系统设置 → 隐私与安全性 → 屏幕录制”中允许录屏。更新后可能需要重新授权。
 
+## 软件更新
+
+使用 0.3.0 或更早版本时，先退出 Rimva，手动下载安装一次[新版](https://github.com/Yalyenea/Rimva/releases/latest)。从 0.3.1 起，可在菜单栏或「设置 → 通用」中点「检查更新…」。
+
+在「设置 → 通用 → 软件更新」中选择更新方式。
+
+- **提醒（默认）** 每天检查一次，安装前会询问。
+- **自动安装** 后台下载，退出 Rimva 时安装。macOS 可能要求授权。
+- **手动** 仅在点击「检查更新…」时联网检查。
+
+Rimva 从 GitHub Releases 获取签名的更新清单，在解压前验证下载包。检查更新不会上传截图或编辑内容。命令行工具不会检查更新。
+
 ## 功能
 
 - 区域、窗口、全屏和长截屏，长截屏支持手动和自动滚动。
@@ -146,7 +158,7 @@ rimva --help
 
 ## 本地开发
 
-本地开发需要搭载 Apple 芯片的 Mac、macOS 14 或更新版本，以及 [just](https://github.com/casey/just)。编译 Icon Composer 图标需要 Xcode 26 或更新版本。项目使用 Swift Package Manager，无第三方依赖。
+本地开发需要搭载 Apple 芯片的 Mac、macOS 14 或更新版本，以及 [just](https://github.com/casey/just)。编译 Icon Composer 图标需要 Xcode 26 或更新版本。首次构建时，Swift Package Manager 会下载指定版本的 [Sparkle](https://sparkle-project.org/) 更新框架。
 
 ### 配置固定签名
 
@@ -201,9 +213,9 @@ just launch
 
 ### GitHub 发布
 
-GitHub Actions 在 Apple 芯片上运行测试，验证应用签名并检查可执行文件仅包含 arm64 架构。推送与 `Sources/Info.plist` 版本一致的标签（例如 `v0.3.0`）后，会创建包含 `Rimva-<版本号>-arm64.zip` 和 `SHA256SUMS` 的 Release。发布包使用临时签名，未经过 Apple 公证。
+GitHub Actions 在 Apple 芯片上运行测试，检查应用和更新组件的签名及 arm64 架构。发布前递增 `Sources/Info.plist` 中的 `CFBundleShortVersionString` 与 `CFBundleVersion`，并更新 `.github/release-notes.md`。推送匹配的标签（如 `v0.3.1`）后，工作流会发布 `Rimva-<版本号>-arm64.zip`、`SHA256SUMS` 和签名的 `appcast.xml`。公开版采用临时签名，未经 Apple 公证。本地固定签名版使用独立的更新偏好，安装公开版需要手动确认。
 
-也可在 Actions 中手动运行 Release 工作流，仅生成构建产物。
+Actions Secret `RIMVA_SPARKLE_PRIVATE_KEY` 中的 [Sparkle 签名密钥](https://sparkle-project.org/documentation/#3-segue-for-security-concerns) 必须与应用内的 `SUPublicEDKey` 配对。请妥善备份密钥。在 `main` 上手动运行 Release 工作流，可生成并验证更新包和清单，不会公开发布。
 
 ## 代码结构
 

@@ -44,6 +44,20 @@ mkdir -p "$app_path/Contents/Resources"
 executable="$app_path/Contents/MacOS/Rimva"
 cp "$binary_dir/Rimva" "$executable"
 install -m 755 scripts/rimva "$app_path/Contents/Resources/rimva"
+# SwiftPM links Sparkle beside the executable. The installed app loads it from Frameworks.
+xcrun install_name_tool -add_rpath '@executable_path/../Frameworks' "$executable"
+framework="$app_path/Contents/Frameworks/Sparkle.framework"
+mkdir -p "$framework"
+# Rimva is not sandboxed. Sparkle's optional XPC services and SDK headers are unused.
+rsync -a --delete --delete-excluded --exclude=Headers --exclude=PrivateHeaders --exclude=Modules \
+    --exclude=XPCServices "$binary_dir/Sparkle.framework/" "$framework/"
+cp .tmp/swift-build/artifacts/*/Sparkle/LICENSE "$app_path/Contents/Resources/Sparkle-LICENSE.txt"
+for binary in "$framework"/Versions/Current/{Sparkle,Autoupdate,Updater.app/Contents/MacOS/Updater}; do
+    if [[ "$(lipo -archs "$binary")" != arm64 ]]; then
+        lipo "$binary" -thin arm64 -output "$binary"
+    fi
+done
+codesign --force --sign "$signing_identity" --timestamp=none "$framework"
 if [[ "$configuration" == release ]]; then
     # SwiftPM can embed the developer's Xcode directory even without debug info.
     # Keep the system and loader-relative search paths for the packaged app.
@@ -65,6 +79,11 @@ for language in en zh-Hans; do
     cp "Sources/RimvaCore/Resources/$language.lproj/InfoPlist.strings" "$app_path/Contents/Resources/$language.lproj/"
 done
 cp Sources/Info.plist "$app_path/Contents/Info.plist"
+if [[ "$signing_identity" != "-" ]]; then
+    # A locally signed build must not silently switch to the public ad hoc identity.
+    plutil -insert SUDefaultsDomain -string com.yfff.Rimva.development.updates "$app_path/Contents/Info.plist"
+    plutil -insert SUAllowsAutomaticUpdates -bool false "$app_path/Contents/Info.plist"
+fi
 codesign --force --sign "$signing_identity" --timestamp=none --identifier com.yfff.Rimva "$app_path"
 zsh scripts/verify.sh "$app_path"
 echo "$app_path"

@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     let session = EditorSession()
     let preferences = Preferences.shared
+    let updates = AppUpdates()
     let hotKey: HotKey
     let history: CaptureHistory
     private let capture = CaptureCoordinator()
@@ -56,6 +57,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         NSApp.appearance = preferences.appearance.native
+        updates.start { [weak self] in
+            guard let self else { return false }
+            return self.capture.isCapturing || self.capture.isRecording || self.captureLauncher.isVisible
+        }
         // History is refreshed when opened; quiet startup needs no directory scan.
         historyDirectorySubscription = preferences.$saveFolder.removeDuplicates().dropFirst().sink { [weak self] folder in
             guard let self, self.session.historyShown else { return }
@@ -381,7 +386,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
         if let window = settingsWindow, window.contentView == nil {
             let frame = window.frame
-            let hosting = NSHostingView(rootView: SettingsView(preferences: preferences, hotKey: hotKey) { [weak self] editing in
+            let hosting = NSHostingView(rootView: SettingsView(preferences: preferences, hotKey: hotKey, updates: updates) { [weak self] editing in
                 if editing { self?.session.beginInteraction() } else { self?.session.endInteraction() }
             })
             hosting.sizingOptions = []
@@ -921,6 +926,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let main = NSMenu()
         let app = NSMenu()
         app.addItem(item("设置…", action: #selector(settingsAction), key: ","))
+        app.addItem(item("检查更新…", action: #selector(checkForUpdatesAction)))
         app.addItem(.separator())
         app.addItem(item("退出 Rimva", action: #selector(quitAction), key: "q"))
         let appRoot = NSMenuItem(); appRoot.submenu = app; main.addItem(appRoot)
@@ -973,6 +979,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         menu.addItem(item("导入图片…", action: #selector(importAction)))
         menu.addItem(item("打开编辑器", action: #selector(editorAction)))
         menu.addItem(item("设置…", action: #selector(settingsAction)))
+        menu.addItem(item("检查更新…", action: #selector(checkForUpdatesAction)))
         menu.addItem(.separator())
         menu.addItem(item("退出 Rimva", action: #selector(quitAction)))
         status.menu = menu; statusItem = status
@@ -1058,6 +1065,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         let editing = session.image != nil && !session.historyShown && editorWindow?.isKeyWindow == true
         switch menuItem.action {
+        case #selector(checkForUpdatesAction):
+            menuItem.title = updates.checkTitle
+            return updates.canCheck
         case #selector(saveAction), #selector(saveAsAction), #selector(compressedCopyAction), #selector(copyAction):
             return editing && session.renderError == nil
         case #selector(copyTextAction): return editing && session.renderError == nil && !session.isCopyingText
@@ -1076,6 +1086,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     @objc private func recordingAction() { startCapture(.recording) }
     @objc private func editorAction() { showEditor() }
     @objc private func settingsAction() { showSettings() }
+    @objc private func checkForUpdatesAction() { updates.checkForUpdates() }
     @objc private func importAction() { chooseImage() }
     @objc private func saveAction() { saveImage() }
     @objc private func saveAsAction() { saveImageAs() }

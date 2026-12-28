@@ -88,7 +88,7 @@ struct BackgroundBrowser: View {
     @Binding var previewAppearance: RenderAppearance
     var compact = false
     @ObservedObject private var preferences = Preferences.shared
-    @ObservedObject private var library = BackgroundLibrary.shared
+    @ObservedObject var library = BackgroundLibrary.shared
     @State private var source: BrowserSource = .presets
     @State private var selectedFolder: URL?
 
