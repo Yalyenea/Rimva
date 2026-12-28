@@ -70,7 +70,7 @@ enum RimvaCLI {
             _ = try input.checkResourceIsReachable()
             let image = try ImageExporter.read(input)
             let rendered = try ImageRenderer.render(image: image, state: EditState(), style: style, appearance: appearance)
-            try ImageExporter.saveNewPNG(ImageExporter.png(rendered), to: output)
+            try ImageExporter.save(rendered, to: output, overwrite: false)
         }
     }
 }

@@ -32,6 +32,7 @@ public enum BackgroundImages {
     /// Hidden windows should release decoded backgrounds rather than retain their export-sized pixels.
     public static func clearDecodedCache() {
         cache.removeAllObjects()
+        metadata.removeAllObjects()
     }
 
     public static func thumbnail(url: URL, maxPixelSize: Int = 320) -> CGImage? {
@@ -62,7 +63,12 @@ public enum BackgroundImages {
                   let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
                   let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
                   width > 0, height > 0, width.isFinite, height.isFinite else { throw failure }
-            dimensions = Dimensions(width: width, height: height)
+            // ImageIO applies the orientation transform to the decoded thumbnail.
+            // Compute the aspect-fill scale in those same display coordinates.
+            let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+            dimensions = (5...8).contains(orientation)
+                ? Dimensions(width: height, height: width)
+                : Dimensions(width: width, height: height)
             metadata.setObject(dimensions, forKey: identity)
         }
         let width = dimensions.width

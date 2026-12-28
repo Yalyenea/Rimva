@@ -10,6 +10,10 @@ enum NativeWindowCapture {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         guard !content.displays.isEmpty else { throw Failure.noDisplay }
         guard let window = content.windows.first(where: { $0.windowID == windowID }) else { throw Failure.unavailable }
+        return try await capture(window, includesCursor: includesCursor)
+    }
+
+    static func capture(_ window: SCWindow, includesCursor: Bool) async throws -> (image: CGImage, windowBounds: CGRect?) {
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let configuration = SCStreamConfiguration()
         let scale = CGFloat(filter.pointPixelScale)
@@ -45,24 +49,26 @@ enum NativeWindowCapture {
         let width = image.width, height = image.height
         guard width > 0, height > 0, width <= 32_768, height <= 32_768,
               width * height <= 100_000_000 else { throw ImageRenderingError.imageTooLarge }
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        let result = try pixels.withUnsafeMutableBytes { bytes -> (CGRect, CGRect?) in
+        // The original image supplies the output colors. Only alpha is needed to
+        // measure the transparent border and the native shadow.
+        var mask = [UInt8](repeating: 0, count: width * height)
+        let result = try mask.withUnsafeMutableBytes { bytes -> (CGRect, CGRect?) in
             guard let context = CGContext(data: bytes.baseAddress, width: width, height: height,
-                                          bitsPerComponent: 8, bytesPerRow: width * 4,
-                                          space: CGColorSpaceCreateDeviceRGB(),
-                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                                              | CGBitmapInfo.byteOrder32Big.rawValue) else {
+                                          bitsPerComponent: 8, bytesPerRow: width,
+                                          space: CGColorSpaceCreateDeviceGray(),
+                                          bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue) else {
                 throw ImageRenderingError.allocationFailed
             }
+            context.setBlendMode(.copy)
             context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
             let pixels = bytes.bindMemory(to: UInt8.self)
             var minX = width, minY = height, maxX = -1, maxY = -1
             var columns = [Int](repeating: 0, count: windowSize == nil ? 0 : width)
             var rows = [Int](repeating: 0, count: windowSize == nil ? 0 : height)
             for y in 0..<height {
-                for x in 0..<width where pixels[(y * width + x) * 4 + 3] != 0 {
+                for x in 0..<width where pixels[y * width + x] != 0 {
                     if windowSize != nil {
-                        let alpha = Int(pixels[(y * width + x) * 4 + 3])
+                        let alpha = Int(pixels[y * width + x])
                         columns[x] += alpha; rows[y] += alpha
                     }
                     minX = min(minX, x); maxX = max(maxX, x)

@@ -17,6 +17,31 @@ enum ExportError: LocalizedError {
     }
 }
 
+enum ImageInput: Sendable {
+    case file(URL), data(Data)
+
+    static let dropTypes: [UTType] = [.fileURL, .png, .jpeg, .tiff]
+
+    @MainActor static func dropped(from provider: NSItemProvider, type: UTType) async throws -> ImageInput {
+        let data: Data = try await withCheckedThrowingContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, error in
+                if let data { continuation.resume(returning: data) }
+                else { continuation.resume(throwing: error ?? ExportError.unreadable) }
+            }
+        }
+        guard type == .fileURL else { return .data(data) }
+        guard let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL else { throw ExportError.unreadable }
+        return .file(url)
+    }
+
+    func decode() throws -> CGImage {
+        switch self {
+        case .file(let url): return try ImageExporter.read(url)
+        case .data(let data): return try ImageExporter.read(data: data)
+        }
+    }
+}
+
 enum ImageExporter {
     static func png(_ image: CGImage) throws -> Data {
         try encode(image, as: .png)
@@ -24,11 +49,16 @@ enum ImageExporter {
 
     static func encode(_ image: CGImage, as type: UTType, properties: [CFString: Any] = [:]) throws -> Data {
         let data = NSMutableData()
-        let error = type == .jpeg ? ExportError.jpegEncoding : .encoding
-        guard let destination = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil) else { throw error }
+        let destination = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil)
+        try write(image, to: destination, properties: properties, error: type == .jpeg ? .jpegEncoding : .encoding)
+        return data as Data
+    }
+
+    private static func write(_ image: CGImage, to destination: CGImageDestination?,
+                              properties: [CFString: Any] = [:], error: ExportError = .encoding) throws {
+        guard let destination else { throw error }
         CGImageDestinationAddImage(destination, image, properties as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { throw error }
-        return data as Data
     }
 
     @MainActor static func copy(_ image: CGImage) throws {
@@ -69,30 +99,52 @@ enum ImageExporter {
         return "Rimva \(formatter.string(from: Date())).png"
     }
 
-    static func save(_ image: CGImage, to url: URL) throws {
-        try png(image).write(to: url, options: .atomic)
+    private enum Conflict { case replace, fail, addSuffix }
+
+    static func save(_ image: CGImage, to url: URL, overwrite: Bool = true) throws {
+        try savePNG(to: url, onConflict: overwrite ? .replace : .fail) { try writePNG(image, to: $0) }
+    }
+
+    // File-only exports can encode directly to disk. Publish only a finalized PNG.
+    private static func writePNG(_ image: CGImage, to url: URL) throws {
+        try write(image, to: CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil))
     }
 
     static func saveAutomatically(_ image: CGImage, in folder: URL) throws -> URL {
-        try saveAutomatically(png: png(image), in: folder)
+        try savePNG(to: folder.appendingPathComponent(suggestedName()), onConflict: .addSuffix) {
+            try writePNG(image, to: $0)
+        }
     }
 
     static func saveAutomatically(png data: Data, in folder: URL) throws -> URL {
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        return try saveNewPNG(data, to: folder.appendingPathComponent(suggestedName()), addSuffixOnConflict: true)
+        try savePNG(to: folder.appendingPathComponent(suggestedName()), onConflict: .addSuffix) {
+            try data.write(to: $0, options: .withoutOverwriting)
+        }
     }
 
     @discardableResult
-    static func saveNewPNG(_ data: Data, to destination: URL, addSuffixOnConflict: Bool = false) throws -> URL {
+    private static func savePNG(to destination: URL, onConflict: Conflict, write: (URL) throws -> Void) throws -> URL {
+        let manager = FileManager.default
         let folder = destination.deletingLastPathComponent()
+        if onConflict == .addSuffix {
+            try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        } else {
+            _ = try folder.checkResourceIsReachable()
+        }
         let temporary = folder.appendingPathComponent(".rimva-export-\(UUID().uuidString)")
+        defer { try? manager.removeItem(at: temporary) }
         do {
-            try data.write(to: temporary, options: .withoutOverwriting)
+            try write(temporary)
         } catch let error as CocoaError {
             let path = error.code == .fileNoSuchFile ? folder.path : destination.path
             throw CocoaError(error.code, userInfo: [NSFilePathErrorKey: path, NSUnderlyingErrorKey: error])
         }
-        defer { try? FileManager.default.removeItem(at: temporary) }
+        var directory: ObjCBool = false
+        if onConflict == .replace, manager.fileExists(atPath: destination.path, isDirectory: &directory) {
+            guard !directory.boolValue else { throw CocoaError(.fileWriteFileExists) }
+            _ = try manager.replaceItemAt(destination, withItemAt: temporary)
+            return destination
+        }
         let name = destination.deletingPathExtension().lastPathComponent
         var url = destination
         var suffix = 2
@@ -103,7 +155,7 @@ enum ImageExporter {
             guard error == EEXIST else {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(error), userInfo: [NSFilePathErrorKey: url.path])
             }
-            guard addSuffixOnConflict else {
+            guard onConflict == .addSuffix else {
                 throw CocoaError(.fileWriteFileExists, userInfo: [NSFilePathErrorKey: url.path])
             }
             url = folder.appendingPathComponent("\(name) \(suffix).png")
@@ -113,12 +165,7 @@ enum ImageExporter {
     }
 
     static func read(_ url: URL) throws -> CGImage {
-        try Task.checkCancellation()
-        guard url.isFileURL,
-              let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
-            throw ExportError.unreadable
-        }
-        return try read(source, allowedTypes: [.png, .jpeg])
+        try readFile(url, maximum: nil).image
     }
 
     static func read(data: Data) throws -> CGImage {
@@ -126,10 +173,20 @@ enum ImageExporter {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             throw ExportError.unreadable
         }
-        return try read(source, allowedTypes: [.png, .jpeg, .tiff])
+        return try decode(source, allowedTypes: [.png, .jpeg, .tiff]).image
     }
 
-    private static func read(_ source: CGImageSource, allowedTypes: [UTType]) throws -> CGImage {
+    static func readFile(_ url: URL, maximum: Int?) throws -> (image: CGImage, size: CGSize) {
+        try Task.checkCancellation()
+        guard url.isFileURL,
+              let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            throw ExportError.unreadable
+        }
+        return try decode(source, allowedTypes: [.png, .jpeg], maximum: maximum)
+    }
+
+    private static func decode(_ source: CGImageSource, allowedTypes: [UTType], maximum: Int? = nil) throws
+        -> (image: CGImage, size: CGSize) {
         try Task.checkCancellation()
         guard let type = CGImageSourceGetType(source),
               let contentType = UTType(type as String),
@@ -154,15 +211,35 @@ enum ImageExporter {
             throw ImageRenderingError.imageTooLarge
         }
         try Task.checkCancellation()
-        // Apply camera orientation without reducing the original pixel dimensions.
+        let fullSize = Int(max(width, height))
+        let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let size = (5...8).contains(orientation) ? CGSize(width: height, height: width) : CGSize(width: width, height: height)
+        // A full-size thumbnail can allocate an extra image and leave the canvas
+        // converting its pixel format on every draw. Decode upright RGB inputs once.
+        if maximum == nil, orientation == 1, depth == 8,
+           properties[kCGImagePropertyColorModel] as? String == kCGImagePropertyColorModelRGB as String {
+            guard let original = CGImageSourceCreateImageAtIndex(source, 0, nil),
+                  let space = original.colorSpace, space.model == .rgb else { throw ExportError.undecodable }
+            guard let context = CGContext(data: nil, width: original.width, height: original.height,
+                                          bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                throw ImageRenderingError.allocationFailed
+            }
+            context.setBlendMode(.copy)
+            context.draw(original, in: CGRect(origin: .zero, size: size))
+            try Task.checkCancellation()
+            guard CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete,
+                  let image = context.makeImage() else { throw ExportError.undecodable }
+            return (image, size)
+        }
         let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                                        kCGImageSourceCreateThumbnailWithTransform: true,
-                                       kCGImageSourceThumbnailMaxPixelSize: Int(max(width, height)),
+                                       kCGImageSourceThumbnailMaxPixelSize: min(maximum ?? fullSize, fullSize),
                                        kCGImageSourceShouldCacheImmediately: true]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             throw ExportError.undecodable
         }
         try Task.checkCancellation()
-        return image
+        return (image, size)
     }
 }

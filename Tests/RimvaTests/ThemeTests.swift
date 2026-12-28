@@ -16,7 +16,7 @@ final class ThemeTests: XCTestCase {
         }
     }
 
-    func testRosePineActiveLabelsRemainReadable() throws {
+    func testLabelsAndStatusMessagesRemainReadableInBothThemes() throws {
         func luminance(_ color: NSColor) throws -> CGFloat {
             let rgb = try XCTUnwrap(color.usingColorSpace(.sRGB))
             let linear = [rgb.redComponent, rgb.greenComponent, rgb.blueComponent].map {
@@ -25,10 +25,16 @@ final class ThemeTests: XCTestCase {
             return linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722
         }
         for dark in [false, true] {
-            let palette = AppTheme.rosePine.palette(dark: dark)
-            for (foreground, background) in [(palette.accentText, palette.selection), (palette.onAccent, palette.accent)] {
-                let values = try [luminance(foreground), luminance(background)]
-                XCTAssertGreaterThanOrEqual((values.max()! + 0.05) / (values.min()! + 0.05), 4.5)
+            for theme in AppTheme.allCases {
+                let palette = theme.palette(dark: dark)
+                var pairs = [(palette.accentText, palette.selection), (palette.onAccent, palette.accent)]
+                for background in [palette.background, palette.surface, palette.canvas, palette.elevated] {
+                    pairs += [palette.text, palette.secondary, palette.warning, palette.error].map { ($0, background) }
+                }
+                for (foreground, background) in pairs {
+                    let values = try [luminance(foreground), luminance(background)]
+                    XCTAssertGreaterThanOrEqual((values.max()! + 0.05) / (values.min()! + 0.05), 4.5)
+                }
             }
         }
     }

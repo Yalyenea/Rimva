@@ -1,3 +1,7 @@
+#if !arch(arm64)
+#error("Rimva requires Apple silicon (arm64).")
+#endif
+
 import AppKit
 
 @main

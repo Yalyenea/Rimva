@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import CoreVideo
 import ImageIO
@@ -63,5 +64,58 @@ final class ScreenRecordingTests: XCTestCase {
         let frame = try XCTUnwrap(CGImageSourceCreateImageAtIndex(gif, 0, nil))
         XCTAssertEqual(frame.width, 96)
         XCTAssertEqual(frame.height, 64)
+    }
+
+    func testGIFKeepsFinalChangeAndCancelledExportAllowsRetry() async throws {
+        let project = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let folder = project.appendingPathComponent(".tmp/recording-tests-\(UUID())")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let video = folder.appendingPathComponent("source.mp4")
+        let destination = folder.appendingPathComponent("result.gif")
+        let writer = try ScreenRecordingWriter(url: video, width: 96, height: 64, onFirstFrame: {},
+                                               onError: { XCTFail("\($0)") })
+        for (time, color) in [(0, UInt32(0xffff0000)), (465, 0xff0000ff)] {
+            var storage: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferCreate(nil, 96, 64, kCVPixelFormatType_32BGRA, nil, &storage), kCVReturnSuccess)
+            let buffer = try XCTUnwrap(storage)
+            XCTAssertEqual(CVPixelBufferLockBaseAddress(buffer, []), kCVReturnSuccess)
+            let count = CVPixelBufferGetBytesPerRow(buffer) * 64 / 4
+            let pixels = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer)).assumingMemoryBound(to: UInt32.self)
+            pixels.initialize(repeating: color, count: count)
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            writer.queue.sync { writer.consume(buffer, at: CMTime(value: Int64(time), timescale: 1000)) }
+        }
+        try await writer.finish(at: recordingClock() + CMTime(value: 500, timescale: 1000))
+        let existing = Data("previous file".utf8)
+        try existing.write(to: destination)
+        let export = Task {
+            try await RecordingExport.save(video, to: destination, format: .gif) { fraction in
+                if fraction > 0 { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        do { try await export.value; XCTFail("A cancelled export must not replace the destination") }
+        catch is CancellationError {}
+        XCTAssertEqual(try Data(contentsOf: destination), existing)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), ["result.gif", "source.mp4"])
+        try await RecordingExport.save(video, to: destination, format: .gif)
+        let gif = try XCTUnwrap(CGImageSourceCreateWithURL(destination as CFURL, nil))
+        let count = CGImageSourceGetCount(gif)
+        XCTAssertGreaterThan(count, 1)
+        func color(at index: Int) throws -> NSColor {
+            let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(gif, index, nil))
+            return try XCTUnwrap(NSBitmapImageRep(cgImage: image).colorAt(x: 50, y: 30)?.usingColorSpace(.sRGB))
+        }
+        XCTAssertGreaterThan(try color(at: 0).redComponent, 0.9)
+        XCTAssertGreaterThan(try color(at: count - 1).blueComponent, 0.9)
+        var total = 0.0
+        for index in 0..<count {
+            let properties = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(gif, index, nil) as? [CFString: Any])
+            let metadata = try XCTUnwrap(properties[kCGImagePropertyGIFDictionary] as? [CFString: Any])
+            total += try XCTUnwrap(metadata[kCGImagePropertyGIFUnclampedDelayTime] as? Double)
+        }
+        let duration = try await AVURLAsset(url: video).load(.duration)
+        XCTAssertEqual(total, duration.seconds, accuracy: 0.011)
     }
 }

@@ -45,6 +45,40 @@ final class BackgroundImageTests: XCTestCase {
         XCTAssertEqual(restored, original)
     }
 
+    func testIndependentFillsShareTheDaySettingOnlyWhenRequested() throws {
+        var style = BackgroundStyle(customHex: "#FF0000", padding: 0, rounded: false, shadow: .off)
+        let day = try render(style: style)
+        style.setFill(.solid("#0011FF"), for: .dark)
+        XCTAssertEqual(pixel(try render(style: style, appearance: .dark), x: 0, y: 0), [0, 17, 255, 255])
+        style.setFill(.preset(.moonAbstract), for: .dark)
+        XCTAssertEqual(style.fill(for: .light), .solid("#FF0000"))
+        XCTAssertEqual(style.fill(for: .dark), .preset(.moonAbstract))
+        XCTAssertEqual(try JSONDecoder().decode(BackgroundStyle.self, from: JSONEncoder().encode(style)), style)
+        style.followsAppearance = false
+        XCTAssertEqual(try render(style: style, appearance: .dark).dataProvider?.data as Data?, day.dataProvider?.data as Data?)
+        style.followsAppearance = true
+        XCTAssertEqual(style.fill(for: .dark), .preset(.moonAbstract))
+        style.useDayFillAtNight()
+        style.setFill(.preset(.pine), for: .light)
+        XCTAssertEqual(style.fill(for: .dark), .preset(.pine))
+    }
+
+    func testSavedNightImageMigratesWithoutRevivingUnusedFiles() throws {
+        for source in [BackgroundSource.preset, .image] {
+            let data = Data("""
+            {"enabled":true,"preset":"鸢尾","padding":48,"rounded":true,"radius":16,"shadow":"light",
+             "source":"\(source.rawValue)","lightImagePath":"a.png","darkImagePath":"b.png"}
+            """.utf8)
+            var style = try JSONDecoder().decode(BackgroundStyle.self, from: data)
+            XCTAssertEqual(style.fill(for: .dark), source == .image ? .image("b.png") : .preset(.iris))
+            style.setFill(.solid("#224488"), for: .light)
+            XCTAssertEqual(style.fill(for: .dark), source == .image ? .image("b.png") : .solid("#224488"))
+        }
+        var nightOnly = BackgroundStyle(source: .image, darkImagePath: "only.png")
+        nightOnly.useDayFillAtNight()
+        XCTAssertEqual(nightOnly.fill(for: .light), .image("only.png"))
+    }
+
     func testImageBackgroundUsesCenteredAspectFill() throws {
         let background = try fixture(width: 12, height: 6) { x, _ in
             x < 4 ? [255, 0, 0, 255] : x < 8 ? [0, 255, 0, 255] : [0, 0, 255, 255]
@@ -63,6 +97,18 @@ final class BackgroundImageTests: XCTestCase {
         let output = try render(style: imageStyle(light: try save(background, name: "vertical.png").path))
         XCTAssertEqual(pixel(output, x: 0, y: 0), [255, 0, 0, 255])
         XCTAssertEqual(pixel(output, x: 0, y: 5), [0, 0, 255, 255])
+    }
+
+    func testAspectFillComputesResolutionAfterEXIFRotation() throws {
+        let url = folder.appendingPathComponent("portrait.jpg")
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil))
+        let source = try XCTUnwrap(try bitmap(width: 1024, height: 256).makeImage())
+        CGImageDestinationAddImage(destination, source, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        // Filling a wide frame with a rotated portrait needs every available horizontal pixel.
+        let image = try BackgroundImages.image(url: url, targetSize: CGSize(width: 500, height: 100))
+        XCTAssertEqual(image.width, 256)
+        XCTAssertEqual(image.height, 1024)
     }
 
     func testDayNightSelectionAndFixedAppearance() throws {

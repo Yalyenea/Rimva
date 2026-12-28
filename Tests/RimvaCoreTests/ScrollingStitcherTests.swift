@@ -3,6 +3,22 @@ import XCTest
 @testable import RimvaCore
 
 final class ScrollingStitcherTests: XCTestCase {
+    func testPreviewFiltersFineLinesAndLeavesNativeRowsUntouched() throws {
+        let first = try fixture(width: 128, height: 120) { x, y in
+            let shade: UInt8 = (x + y).isMultiple(of: 2) ? 255 : 0
+            return [shade, shade, shade, 255]
+        }
+        let capture = try ScrollingStitcher(first: first)
+        let preview = try capture.preview(maximumWidth: 64, maximumHeight: 60)
+        XCTAssertEqual(preview.width, 64)
+        XCTAssertEqual(preview.height, 60)
+        let center = pixel(preview, x: 32, y: 30)
+        XCTAssertTrue((115...140).contains(center[0]), "Thin lines must not collapse to a single solid color")
+        XCTAssertEqual(center[3], 255)
+        try assertPixels(capture.image(), equalTo: first)
+        try assertPixels(capture.preview(), equalTo: first)
+    }
+
     func testExactOverlapAddsOnlyNewNativeRows() throws {
         var stitcher = try ScrollingStitcher(first: capture(offset: 0))
         XCTAssertEqual(try stitcher.append(capture(offset: 28)), .appended(pixels: 28))

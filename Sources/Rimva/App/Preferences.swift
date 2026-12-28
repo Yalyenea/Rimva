@@ -55,7 +55,13 @@ final class Preferences: ObservableObject {
     @Published var statusMessage: String?
     @Published var lastSavedURL: URL?
 
-    var palette: ThemePalette { theme.dynamicPalette }
+    private var cachedPalette: ThemePalette?
+    var palette: ThemePalette {
+        if let cachedPalette { return cachedPalette }
+        let colors = theme.dynamicPalette
+        cachedPalette = colors
+        return colors
+    }
     var renderAppearance: RenderAppearance {
         NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light
     }
@@ -105,6 +111,7 @@ final class Preferences: ObservableObject {
     }
 
     private func notifyThemeChanged() {
+        cachedPalette = nil
         NotificationCenter.default.post(name: .rimvaThemeChanged, object: nil)
     }
 

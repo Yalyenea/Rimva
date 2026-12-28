@@ -183,7 +183,7 @@ final class CaptureCoordinator {
             view.isRecordingMode = mode == .recording
             view.isFullScreenMode = mode == .fullScreen
             view.onActivate = { [weak self, weak view] in
-                guard let self, let view else { return }
+                guard let self, let view, self.activeView !== view else { return }
                 self.activeView = view
                 self.views.filter { $0 !== view }.forEach { $0.clearSelection() }
             }
@@ -261,9 +261,9 @@ final class CaptureCoordinator {
             let keys: [UInt32] = mode == .window ? [53, 36, 76, 49] : [53, 36, 76]
             try windowKeys.start(keys, copyKeys: mode == .window ? copyKeys : [:]) { [weak self] key, command in
                 guard let self else { return }
-                switch key {
-                case 53: self.cancel()
-                case 49: self.switchMode()
+                switch (key, command) {
+                case (53, nil): self.cancel()
+                case (49, nil): self.switchMode()
                 default:
                     if let view = self.activeView, view.window?.firstResponder is NSTextView {
                         view.window?.makeFirstResponder(view)

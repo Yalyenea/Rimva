@@ -5,7 +5,7 @@ import SwiftUI
 @MainActor
 final class ScreenRecordingControls: ObservableObject {
     enum Phase {
-        case starting, recording(Date), finishing
+        case starting, recording(Date), finishing, exporting(RecordingExport.Format, Double)
     }
 
     @Published private(set) var phase = Phase.starting
@@ -45,6 +45,11 @@ final class ScreenRecordingControls: ObservableObject {
         phase = .finishing
         outline.orderOut(nil)
         toolbar.orderFrontRegardless()
+    }
+
+    func showExport(_ format: RecordingExport.Format, progress: Double) {
+        phase = .exporting(format, progress)
+        if !toolbar.isVisible { toolbar.orderFrontRegardless() }
     }
 
     func hide() {
@@ -113,30 +118,57 @@ private struct RecordingToolbar: View {
     let stop: () -> Void
     let cancel: () -> Void
     @ObservedObject private var preferences = Preferences.shared
+    @State private var confirmsDiscard = false
 
     var body: some View {
         let palette = preferences.palette
         HStack(spacing: 6) {
-            status(color: Color(nsColor: palette.error))
-                .font(.system(size: 12, weight: .medium).monospacedDigit())
-                .foregroundStyle(Color(nsColor: palette.text))
-                .lineLimit(1)
-            Spacer(minLength: 2)
-            Button(action: cancel) {
-                Image(systemName: "xmark").accessibilityLabel(L("取消"))
+            switch controls.phase {
+            case .finishing:
+                ProgressView().controlSize(.small)
+                Text(L("正在生成…"))
+            case .exporting(let format, let fraction):
+                Text(format.rawValue)
+                if format == .gif {
+                    ProgressView(value: fraction).progressViewStyle(.linear).tint(Color(nsColor: palette.accent))
+                    Text(verbatim: "\(Int(fraction * 100))%").frame(width: 36, alignment: .trailing)
+                } else {
+                    Text(L("正在保存…"))
+                    Spacer()
+                }
+                cancelButton(L("取消导出，返回保存"))
+            case .recording where confirmsDiscard:
+                Button(L("继续录制")) { confirmsDiscard = false }.buttonStyle(ThemedActionStyle())
+                Spacer(minLength: 0)
+                Button(L("丢弃录屏"), action: cancel).buttonStyle(ThemedActionStyle(destructive: true))
+            case .starting, .recording:
+                status(color: Color(nsColor: palette.error))
+                Spacer(minLength: 2)
+                cancelButton(controls.hasStarted ? L("丢弃录屏") : L("取消"))
+                Button(action: stop) {
+                    Label(L("停止"), systemImage: "stop.fill").fixedSize()
+                }
+                .buttonStyle(ThemedActionStyle(prominent: true))
+                .disabled(!controls.hasStarted)
             }
-            .buttonStyle(ThemedActionStyle())
-            .help(L("取消"))
-            Button(action: stop) {
-                Label(L("停止"), systemImage: "stop.fill").fixedSize()
-            }
-            .buttonStyle(ThemedActionStyle(prominent: true))
-            .disabled(!controls.hasStarted)
         }
+        .font(.system(size: 12, weight: .medium).monospacedDigit())
+        .foregroundStyle(Color(nsColor: palette.text))
+        .lineLimit(1)
         .padding(.horizontal, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: palette.background), in: RoundedRectangle(cornerRadius: 10))
         .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Color(nsColor: palette.separator)) }
+    }
+
+    private func cancelButton(_ title: String) -> some View {
+        Button {
+            if controls.hasStarted { confirmsDiscard = true }
+            else { cancel() }
+        } label: { Image(systemName: "xmark") }
+            .buttonStyle(ThemedActionStyle())
+            .accessibilityLabel(title)
+            .help(title)
     }
 
     @ViewBuilder private func status(color: Color) -> some View {
@@ -147,11 +179,12 @@ private struct RecordingToolbar: View {
                 Circle().fill(color).frame(width: 7, height: 7).accessibilityHidden(true)
                 TimelineView(.periodic(from: start, by: 1)) { context in
                     let seconds = max(0, Int(context.date.timeIntervalSince(start)))
-                    let timer = String(format: "%02d:%02d", seconds / 60, seconds % 60)
+                    let timer = seconds < 3600 ? String(format: "%02d:%02d", seconds / 60, seconds % 60)
+                        : String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
                     Text(timer).accessibilityLabel(L("录屏")).accessibilityValue(timer)
                 }
             }
-        case .finishing: Text(L("正在生成…"))
+        case .finishing, .exporting: EmptyView()
         }
     }
 }

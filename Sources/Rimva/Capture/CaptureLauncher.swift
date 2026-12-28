@@ -173,6 +173,7 @@ private struct CaptureLauncherView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(LauncherOptionStyle())
+                .help(L("打开编辑器") + " (5)")
                 .accessibilityLabel(L("打开编辑器"))
                 .accessibilityHint("5")
                 Button(action: openSettings) {
@@ -227,6 +228,7 @@ private struct CaptureLauncherView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(LauncherOptionStyle())
+        .help(title + " (\(key))")
         .accessibilityLabel(title)
         .accessibilityHint(key)
     }

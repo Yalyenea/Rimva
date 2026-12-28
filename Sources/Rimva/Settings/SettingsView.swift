@@ -67,15 +67,15 @@ struct SettingsView: View {
     private var preferencesColumn: some View {
         VStack(alignment: .leading, spacing: 20) {
             section(L("通用")) { general }
+            if let message = preferences.statusMessage { errorText(message) }
+            section(L("截图")) { capture }
+            section(L("保存")) { save }
             section(L("全局快捷键")) {
                 VStack(spacing: 0) { ForEach(ShortcutAction.globalActions) { shortcutRow($0) } }
             }
             section(L("操作快捷键")) {
                 VStack(spacing: 0) { ForEach(ShortcutAction.copyActions) { shortcutRow($0) } }
             }
-            section(L("截图")) { capture }
-            section(L("保存")) { save }
-            if let message = preferences.statusMessage { errorText(message) }
         }
     }
 
@@ -144,23 +144,25 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private func shortcutRow(_ action: ShortcutAction) -> some View {
+        let defaultKey = action == .launcher ? ShortcutAction.launcherKey : action.defaultKey
+        let current = hotKey.combination(for: action)
         settingsRow(action.title) {
             HStack(spacing: 4) {
                 ShortcutRecorder(hotKey: hotKey, action: action, tint: palette.text)
                     .frame(width: 104, height: 26)
-                if let defaultKey = action.defaultKey {
-                    let current = hotKey.combination(for: action)
-                    Button { setShortcut(nil, for: action) } label: {
-                        Image(systemName: "xmark.circle").frame(width: 20, height: 26)
-                    }
-                    .buttonStyle(.plain).disabled(current == nil)
-                    .accessibilityLabel(L("清除快捷键")).help(L("清除快捷键"))
+                Button { setShortcut(nil, for: action) } label: {
+                    Image(systemName: "xmark.circle").frame(width: 20, height: 26)
+                }
+                .buttonStyle(.plain).disabled(current == nil)
+                .accessibilityLabel(L("%@（%@）", L("清除快捷键"), action.title)).help(L("清除快捷键"))
+                if let defaultKey {
                     Button { setShortcut(defaultKey, for: action) } label: {
                         Image(systemName: "arrow.counterclockwise").frame(width: 20, height: 26)
                     }
                     .buttonStyle(.plain).disabled(current == defaultKey)
-                    .accessibilityLabel(L("恢复默认快捷键")).help(L("恢复默认快捷键"))
-                }
+                    .accessibilityLabel(L("%@（%@）", L("恢复默认快捷键"), action.title))
+                    .help(L("%@（%@）", L("恢复默认快捷键"), defaultKey.label))
+                } else { Color.clear.frame(width: 20, height: 26).accessibilityHidden(true) }
             }
         }
         if let error = hotKey.error, hotKey.errorAction == action { errorText(error).padding(.vertical, 6) }
@@ -261,6 +263,7 @@ struct SettingsView: View {
             BackgroundStyleControls(style: $preferences.defaultStyle, onEditingChanged: onStyleEditingChanged)
             if let previewError { errorText(previewError) }
             BackgroundBrowser(style: $preferences.defaultStyle, previewAppearance: $previewAppearance)
+                .disabled(!preferences.defaultStyle.enabled)
         }
     }
 

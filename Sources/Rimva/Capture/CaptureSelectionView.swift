@@ -20,7 +20,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     var isWindowMode = false { didSet { refreshLabels(); refresh() } }
     var isScrollingMode = false { didSet { refreshLabels(); refresh() } }
     var isRecordingMode = false { didSet { refreshLabels(); refresh() } }
-    var isFullScreenMode = false { didSet { selection = isFullScreenMode ? bounds : nil; refresh() } }
+    var isFullScreenMode = false { didSet { selection = isFullScreenMode ? bounds : nil; refreshLabels(); refresh() } }
     var selectedRect: NSRect? { selection }
     private(set) var selectedWindowIndex: Int?
     var canConfirm: Bool {
@@ -63,7 +63,13 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     private var pointer: NSPoint?
     private(set) var isRecognizingText = false
     private var recognitionMessage: String?
-    private var selectedRatio: CGFloat? { [nil, CGFloat(1), CGFloat(4) / 3, CGFloat(16) / 9][ratioIndex] }
+    private var selectedRatio: CGFloat? {
+        guard ratioIndex != 0, let image else { return nil }
+        let ratios: [CGFloat] = [0, 1, 4 / 3, 16 / 9]
+        let scaleX = bounds.width / CGFloat(image.width)
+        let scaleY = bounds.height / CGFloat(image.height)
+        return ratios[ratioIndex] * scaleX / scaleY
+    }
 
     private enum Drag: Equatable {
         case windowCandidate, elementCandidate, create, move, resize(Int)
@@ -143,6 +149,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     deinit { NotificationCenter.default.removeObserver(self) }
     @objc private func refreshLabels() {
         cancelButton.title = L("取消")
+        cancelButton.setAccessibilityLabel(cancelButton.title)
         cancelButton.toolTip = L("取消 Esc")
         editorButton.title = L("编辑")
         editorButton.toolTip = L("在编辑器中打开")
@@ -159,9 +166,11 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         widthField.toolTip = L("宽度（像素）")
         heightField.toolTip = L("高度（像素）")
         ratioButton.setAccessibilityLabel(L("选区比例"))
-        ratioButton.toolTip = L("选区比例")
+        updateRatioButtons()
         if isWindowMode {
             setAccessibilityLabel(L("窗口截图。单击窗口截图，空格切换区域，Escape 取消。"))
+        } else if isFullScreenMode {
+            setAccessibilityLabel(L("全屏截图。回车截图，Escape 取消。"))
         } else if isRecordingMode {
             setAccessibilityLabel(L("录屏选区。拖动框选，回车录制，Escape 取消。"))
         } else if elementLookup != nil {
@@ -226,14 +235,22 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         // Text width + 14-point icon + 5-point gap + symmetric 8-point padding.
         let font = confirmButton.font ?? NSFont.systemFont(ofSize: 12, weight: .medium)
         func buttonWidth(_ title: String) -> CGFloat { ceil((title as NSString).size(withAttributes: [.font: font]).width) + 35 }
-        let actionWidths = buttons.map { button -> CGFloat in
+        var actionWidths = buttons.map { button -> CGFloat in
             if button === confirmButton && !isScrollingMode && !isRecordingMode {
                 return max(buttonWidth(L("截图")), buttonWidth(L("压缩截图")))
             }
             return buttonWidth(button.title)
         }
         let precisionWidth: CGFloat = showPrecision ? 162 : 0
-        let width = 12 + actionWidths.reduce(0, +) + CGFloat(buttons.count - 1) * 6 + precisionWidth
+        let fixedWidth = 12 + CGFloat(buttons.count - 1) * 6 + precisionWidth
+        let compact = fixedWidth + actionWidths.reduce(0, +) > toolbarSafeBounds.width - 24
+        for button in buttons {
+            guard let cell = button.cell as? CaptureActionCell, cell.showsTitle == compact else { continue }
+            cell.showsTitle = !compact
+            button.needsDisplay = true
+        }
+        if compact { actionWidths = Array(repeating: 28, count: buttons.count) }
+        let width = fixedWidth + actionWidths.reduce(0, +)
         toolbar.frame = Self.toolbarFrame(selection: selection, safeBounds: toolbarSafeBounds,
                                           size: NSSize(width: width, height: 40))
         widthField.isHidden = !showPrecision
@@ -279,8 +296,14 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     }
 
     private func updateRatioButtons() {
+        let value = ratioButtons[ratioIndex].title
+        ratioButton.toolTip = L("%@（%@）", L("选区比例"), value)
+        ratioButton.setAccessibilityValue(value)
+        (ratioButton.cell as? CaptureActionCell)?.selected = ratioIndex != 0
+        ratioButton.needsDisplay = true
         for button in ratioButtons {
             (button.cell as? CaptureActionCell)?.selected = button.tag == ratioIndex
+            button.setAccessibilitySelected(button.tag == ratioIndex)
             button.needsDisplay = true
         }
     }
@@ -326,7 +349,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         addCursorRect(bounds, cursor: isWindowMode ? .pointingHand : .crosshair)
         guard !isWindowMode, canAdjustSelection, let selection else { return }
         addCursorRect(selection, cursor: .openHand)
-        for (index, point) in handles(for: selection).enumerated() {
+        for (index, point) in selection.resizeHandles.enumerated() {
             let cursor: NSCursor = [1, 5].contains(index) ? .resizeUpDown : ([3, 7].contains(index) ? .resizeLeftRight : .crosshair)
             addCursorRect(NSRect(x: point.x - 7, y: point.y - 7, width: 14, height: 14), cursor: cursor)
         }
@@ -344,19 +367,24 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
 
     func updateWindowSelection(at point: NSPoint) {
         guard canHoverWindows else { return }
-        selectedWindowIndex = windowRects.firstIndex(where: { $0.contains(point) })
-        selection = selectedWindowIndex.map { windowRects[$0].intersection(bounds) }
+        let index = windowRects.firstIndex(where: { $0.contains(point) })
+        let rect = index.map { windowRects[$0].intersection(bounds) }
+        guard index != selectedWindowIndex || rect != selection else { return }
+        selectedWindowIndex = index
+        selection = rect
         refresh()
     }
 
     func updateHoverSelection(at point: NSPoint) {
-        pointer = clamped(point)
-        needsDisplay = true
         if canHoverWindows {
             onActivate?()
             updateWindowSelection(at: point)
-            return
+            if isWindowMode || selection != nil { return }
         }
+        // Once committed, the selection is stationary and has no loupe to redraw.
+        guard selection == nil, drag == nil else { return }
+        pointer = clamped(point)
+        needsDisplay = true
         guard canHoverElements, !toolbar.frame.contains(point),
               let windowIndex = windowRects.firstIndex(where: { $0.contains(point) }) else {
             elementCandidate = nil
@@ -425,7 +453,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         }
         if let selection {
             startRect = selection
-            if let handle = handles(for: selection).firstIndex(where: { hypot($0.x - point.x, $0.y - point.y) <= 9 }) {
+            if let handle = selection.resizeHandles.nearestHandle(to: point) {
                 drag = .resize(handle)
                 return
             }
@@ -458,30 +486,39 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
                 selectedWindowIndex = nil
                 self.drag = .create
             }
-            var end = point
-            if let ratio = selectedRatio {
-                let dx = point.x - startPoint.x, dy = point.y - startPoint.y
-                var width = min(abs(dx), abs(dy) * ratio)
-                width = min(width, dx < 0 ? startPoint.x : bounds.maxX - startPoint.x)
-                width = min(width, (dy < 0 ? startPoint.y : bounds.maxY - startPoint.y) * ratio)
-                end = NSPoint(x: startPoint.x + (dx < 0 ? -width : width), y: startPoint.y + (dy < 0 ? -width / ratio : width / ratio))
-            }
-            selection = rect(between: startPoint, and: end)
+            let ratio = selectedRatio ?? (event.modifierFlags.contains(.shift) ? 1 : nil)
+            selection = ratio.map { fittedRect(from: startPoint, to: point, ratio: $0) }
+                ?? rect(between: startPoint, and: point)
         case .move:
             let x = min(max(0, startRect.minX + point.x - startPoint.x), bounds.width - startRect.width)
             let y = min(max(0, startRect.minY + point.y - startPoint.y), bounds.height - startRect.height)
             selection = NSRect(origin: NSPoint(x: x, y: y), size: startRect.size)
         case .resize(let handle):
-            var low = startRect.origin
-            var high = NSPoint(x: startRect.maxX, y: startRect.maxY)
-            // Eight handles run clockwise from bottom-left. The opposite edge stays fixed.
-            if [0, 6, 7].contains(handle) { low.x = point.x }
-            if [2, 3, 4].contains(handle) { high.x = point.x }
-            if [0, 1, 2].contains(handle) { low.y = point.y }
-            if [4, 5, 6].contains(handle) { high.y = point.y }
-            selection = rect(between: low, and: high)
+            if let ratio = selectedRatio {
+                let opposite = startRect.resizeHandles[(handle + 4) % 8]
+                selection = fittedRect(from: opposite, to: point, ratio: ratio, handle: handle)
+                break
+            }
+            selection = startRect.resizing(handle: handle, to: point)
         }
         refresh()
+    }
+
+    // A corner pins the opposite corner. A side pins the opposite midpoint and
+    // expands equally on either side of it, stopping at the first screen edge.
+    private func fittedRect(from anchor: CGPoint, to point: CGPoint, ratio: CGFloat, handle: Int? = nil) -> CGRect {
+        let centerX = handle == 1 || handle == 5
+        let centerY = handle == 3 || handle == 7
+        let left = point.x < anchor.x || (point.x == anchor.x && anchor.x == bounds.maxX)
+        let down = point.y < anchor.y || (point.y == anchor.y && anchor.y == bounds.maxY)
+        let maxWidth = centerX ? 2 * min(anchor.x, bounds.width - anchor.x) : left ? anchor.x : bounds.width - anchor.x
+        let maxHeight = centerY ? 2 * min(anchor.y, bounds.height - anchor.y) : down ? anchor.y : bounds.height - anchor.y
+        let width = min(maxWidth, maxHeight * ratio,
+                        max(centerX ? 0 : abs(point.x - anchor.x), centerY ? 0 : abs(point.y - anchor.y) * ratio))
+        let height = width / ratio
+        return CGRect(x: anchor.x - (centerX ? width / 2 : left ? width : 0),
+                      y: anchor.y - (centerY ? height / 2 : down ? height : 0),
+                      width: width, height: height)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -490,11 +527,10 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
             hasCommittedScrollingSelection = selection != nil
         case .elementCandidate:
             selection = elementCandidate?.selectionRect
-        case .create where selection?.isEmpty == true:
-            selection = nil
         default:
             break
         }
+        if selection?.isEmpty == true { selection = nil }
         elementCandidate = nil
         drag = nil
         refresh()
@@ -518,7 +554,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         }
         if let selection, !selection.isEmpty {
             if !isWindowMode && !isFullScreenMode && canAdjustSelection {
-                for point in handles(for: selection) {
+                for point in selection.resizeHandles {
                     let handle = NSBezierPath(roundedRect: NSRect(x: point.x - 4, y: point.y - 4, width: 8, height: 8), xRadius: 2, yRadius: 2)
                     NSColor.white.setFill()
                     handle.fill()
@@ -528,13 +564,15 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
                 }
             }
             // Region dimensions already live in the toolbar; only window mode and validation need a badge.
-            if let pixelRect, isWindowMode || (isScrollingMode && !canConfirm) {
-                let text = isScrollingMode && !canConfirm ? L("长截屏选区至少为 40 × 80 pt") : "\(Int(pixelRect.width)) × \(Int(pixelRect.height)) px"
+            if let pixelRect, isWindowMode || ((isScrollingMode || isRecordingMode) && !canConfirm) {
+                let text = isScrollingMode ? L("长截屏选区至少为 40 × 80 pt")
+                    : isRecordingMode ? L("录屏选区至少为 2 × 2 px") : "\(Int(pixelRect.width)) × \(Int(pixelRect.height)) px"
                 let y = selection.maxY + 10 > bounds.height - 80 ? max(80, selection.minY - 36) : selection.maxY + 10
                 drawBadge(text, centerX: selection.midX, y: y, fontSize: 11)
             }
         }
-        if let pointer, !isWindowMode, !isFullScreenMode, elementCandidate == nil, selection == nil || drag != nil {
+        if let pointer, !isWindowMode, !isFullScreenMode, elementCandidate == nil, drag != .move,
+           (selection == nil && !toolbar.frame.contains(pointer)) || drag != nil {
             drawMagnifier(at: pointer)
         }
 
@@ -592,6 +630,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     func handleCopyShortcut(_ event: NSEvent) -> Bool {
         guard !isScrollingMode, !isRecordingMode, !isWindowMode,
               let command = copyKeys.first(where: { $0.value.matches(event) })?.key else { return false }
+        if window?.firstResponder is NSTextView, window?.makeFirstResponder(self) != true { return true }
         guard canConfirm else { NSSound.beep(); return true }
         if command == .copyText { copySelectionText() }
         else { onConfirm?(CaptureAction(shortcut: command)) }
@@ -608,8 +647,10 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         let dy: CGFloat = event.keyCode == 125 ? -step : event.keyCode == 126 ? step : 0
         let scaleX = bounds.width / CGFloat(image.width), scaleY = bounds.height / CGFloat(image.height)
         if event.modifierFlags.contains(.option) {
-            selection.size.width = min(bounds.maxX - selection.minX, max(scaleX, selection.width + dx * scaleX))
-            selection.size.height = min(bounds.maxY - selection.minY, max(scaleY, selection.height + dy * scaleY))
+            let proposed = CGSize(width: max(scaleX, selection.width + dx * scaleX),
+                                  height: max(scaleY, selection.height + dy * scaleY))
+            let available = CGSize(width: bounds.maxX - selection.minX, height: bounds.maxY - selection.minY)
+            selection.size = fittedSize(proposed, in: available, useHeight: dy != 0)
         } else {
             selection.origin.x = min(bounds.maxX - selection.width, max(0, selection.minX + dx * scaleX))
             selection.origin.y = min(bounds.maxY - selection.height, max(0, selection.minY + dy * scaleY))
@@ -625,19 +666,21 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
 
     private func applyDimensions(_ sender: Any?) {
         guard let image, var selection else { return }
-        var width = max(1, CGFloat(widthField.integerValue)) * bounds.width / CGFloat(image.width)
-        var height = max(1, CGFloat(heightField.integerValue)) * bounds.height / CGFloat(image.height)
-        if let ratio = selectedRatio {
-            if sender as? NSTextField === heightField { width = height * ratio }
-            else { height = width / ratio }
-        }
-        let factor = min(1, min(bounds.width / width, bounds.height / height))
-        width *= factor; height *= factor
-        selection.size = NSSize(width: width, height: height)
-        selection.origin.x = min(selection.minX, bounds.maxX - width)
-        selection.origin.y = min(selection.minY, bounds.maxY - height)
+        let proposed = CGSize(width: max(1, CGFloat(widthField.integerValue)) * bounds.width / CGFloat(image.width),
+                              height: max(1, CGFloat(heightField.integerValue)) * bounds.height / CGFloat(image.height))
+        selection.size = fittedSize(proposed, in: bounds.size, useHeight: sender as? NSTextField === heightField)
+        selection.origin.x = min(selection.minX, bounds.maxX - selection.width)
+        selection.origin.y = min(selection.minY, bounds.maxY - selection.height)
         self.selection = selection
         refresh()
+    }
+
+    private func fittedSize(_ proposed: CGSize, in limit: CGSize, useHeight: Bool) -> CGSize {
+        guard let ratio = selectedRatio else {
+            return CGSize(width: min(proposed.width, limit.width), height: min(proposed.height, limit.height))
+        }
+        let width = min(limit.width, limit.height * ratio, useHeight ? proposed.height * ratio : proposed.width)
+        return CGSize(width: width, height: width / ratio)
     }
 
     func controlTextDidBeginEditing(_ notification: Notification) {
@@ -649,6 +692,25 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         applyDimensions(notification.object)
     }
 
+    static func magnifierFrame(near point: CGPoint, in safeBounds: CGRect, avoiding toolbar: CGRect) -> CGRect {
+        let safe = safeBounds.insetBy(dx: 8, dy: 8)
+        let side: CGFloat = 102
+        let offset: CGFloat = 24
+        let xs = [point.x + offset, point.x - offset - side]
+        let ys = [point.y + offset, point.y - offset - side, toolbar.maxY + 8, toolbar.minY - side - 8]
+        for x in xs {
+            for y in ys {
+                let frame = CGRect(x: x, y: y, width: side, height: side)
+                if safe.contains(frame), !frame.intersects(toolbar) { return frame }
+            }
+        }
+        // When one axis is tight, slide along the edge without crossing the pointer.
+        let x = point.x < safe.midX ? xs[0] : xs[1]
+        let y = point.y < safe.midY ? ys[0] : ys[1]
+        return CGRect(x: min(max(safe.minX, x), safe.maxX - side),
+                      y: min(max(safe.minY, y), safe.maxY - side), width: side, height: side)
+    }
+
     private func drawMagnifier(at point: NSPoint) {
         guard let image else { return }
         let scaleX = CGFloat(image.width) / bounds.width, scaleY = CGFloat(image.height) / bounds.height
@@ -657,7 +719,7 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         let source = CGRect(x: x - 8, y: y - 8, width: 17, height: 17)
         let sample = source.intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
         guard let crop = image.cropping(to: sample) else { return }
-        let box = NSRect(x: max(8, min(point.x + 24, bounds.width - 112)), y: max(8, min(point.y + 24, bounds.height - 112)), width: 102, height: 102)
+        let box = Self.magnifierFrame(near: point, in: toolbarSafeBounds, avoiding: toolbar.frame)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current?.imageInterpolation = .none
         NSColor.black.setFill(); box.fill()
@@ -667,12 +729,19 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
         let magnified = NSImage(cgImage: crop, size: .zero)
         magnified.cacheMode = .never
         magnified.draw(in: destination)
+        let path = NSBezierPath(rect: box)
+        // Leave the sampled pixel visible on both light and dark content.
+        path.appendRect(box.insetBy(dx: 47, dy: 47))
+        for sign: CGFloat in [-1, 1] {
+            path.move(to: NSPoint(x: box.midX + sign * 6, y: box.midY))
+            path.line(to: NSPoint(x: box.midX + sign * 18, y: box.midY))
+            path.move(to: NSPoint(x: box.midX, y: box.midY + sign * 6))
+            path.line(to: NSPoint(x: box.midX, y: box.midY + sign * 18))
+        }
+        NSColor.black.withAlphaComponent(0.7).setStroke()
+        path.lineWidth = 2; path.stroke()
         NSColor.white.setStroke()
-        let path = NSBezierPath(rect: box); path.lineWidth = 2; path.stroke()
-        let cross = NSBezierPath()
-        cross.move(to: NSPoint(x: box.midX, y: box.minY)); cross.line(to: NSPoint(x: box.midX, y: box.maxY))
-        cross.move(to: NSPoint(x: box.minX, y: box.midY)); cross.line(to: NSPoint(x: box.maxX, y: box.midY))
-        cross.lineWidth = 0.5; cross.stroke()
+        path.lineWidth = 1; path.stroke()
         NSGraphicsContext.restoreGraphicsState()
     }
 
@@ -682,11 +751,6 @@ final class CaptureSelectionView: NSView, NSTextFieldDelegate {
     }
     private func rect(between a: NSPoint, and b: NSPoint) -> NSRect {
         NSRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
-    }
-    private func handles(for r: NSRect) -> [NSPoint] {
-        [NSPoint(x: r.minX, y: r.minY), NSPoint(x: r.midX, y: r.minY), NSPoint(x: r.maxX, y: r.minY),
-         NSPoint(x: r.maxX, y: r.midY), NSPoint(x: r.maxX, y: r.maxY), NSPoint(x: r.midX, y: r.maxY),
-         NSPoint(x: r.minX, y: r.maxY), NSPoint(x: r.minX, y: r.midY)]
     }
     private func drawBadge(_ text: String, centerX: CGFloat, y: CGFloat, fontSize: CGFloat) {
         let palette = Preferences.shared.palette

@@ -28,11 +28,11 @@ public enum ImageRenderingError: LocalizedError {
 }
 
 public enum ImageRenderer {
-    private struct Layout {
-        var crop: CGRect
-        var content: CGRect
-        var size: CGSize
-        var window: CGRect?
+    package struct Layout {
+        package let crop: CGRect
+        package let content: CGRect
+        package let size: CGSize
+        let window: CGRect?
     }
 
     private struct Shadow {
@@ -98,7 +98,10 @@ public enum ImageRenderer {
         // A single top-left coordinate system serves imported images and editor gestures.
         context.translateBy(x: 0, y: layout.size.height)
         context.scaleBy(x: 1, y: -1)
-        try draw(image: image, state: state, style: style, appearance: appearance, in: context)
+        // AppKit text drawing can otherwise keep the bitmap context alive through PNG encoding.
+        try autoreleasepool {
+            try draw(image: image, state: state, style: style, appearance: appearance, in: context)
+        }
 
         guard let output = context.makeImage() else { throw ImageRenderingError.allocationFailed }
         return output
@@ -133,23 +136,7 @@ public enum ImageRenderer {
             : 0
         let outline = CGPath(roundedRect: frame, cornerWidth: radius, cornerHeight: radius, transform: nil)
         if style.enabled, layout.window == nil, let shadow = shadow(for: style.shadow) {
-            let transform = context.ctm
-            let scale = hypot(transform.a, transform.b)
-            let caster = try shadowImage(image, crop: layout.crop, radius: radius, scale: scale)
-            context.saveGState()
-            // Preserve the source's native shadow and translucency inside its canvas.
-            // Only the added shadow extends beyond it; transparent margins cast nothing.
-            context.addRect(CGRect(origin: .zero, size: layout.size))
-            context.addPath(outline)
-            context.clip(using: .evenOdd)
-            // Shadows use base-space values, so scale their metrics with the preview transform.
-            context.setShadow(
-                offset: CGSize(width: transform.c * shadow.offset, height: transform.d * shadow.offset),
-                blur: shadow.blur * scale,
-                color: NSColor.black.withAlphaComponent(shadow.opacity).cgColor
-            )
-            drawSource(caster, in: context, rect: layout.content)
-            context.restoreGState()
+            try drawShadow(shadow, of: image, layout: layout, outline: outline, radius: radius, in: context)
         }
 
         context.saveGState()
@@ -174,7 +161,8 @@ public enum ImageRenderer {
             context.addRect(window)
             context.clip(using: .evenOdd)
             context.translateBy(x: layout.content.minX - layout.crop.minX, y: layout.content.minY - layout.crop.minY)
-            drawExcludingRedactions(redactions.map(\.1), crop: layout.crop, in: context) {
+            let nativeBounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+            drawExcludingRedactions(redactions.map(\.1), crop: nativeBounds, in: context) {
                 drawSource(image, in: context)
             }
             context.restoreGState()
@@ -208,7 +196,7 @@ public enum ImageRenderer {
         }
     }
 
-    private static func layout(image: CGImage, state: EditState, style: BackgroundStyle) throws -> Layout {
+    package static func layout(image: CGImage, state: EditState, style: BackgroundStyle) throws -> Layout {
         guard style.contentOpacity.isFinite, (0...1).contains(style.contentOpacity) else {
             throw ImageRenderingError.invalidOpacity
         }
@@ -259,18 +247,18 @@ public enum ImageRenderer {
     private static func drawBackground(
         _ style: BackgroundStyle, appearance: RenderAppearance, size: CGSize, in context: CGContext
     ) throws {
-        if style.source == .preset, let hex = style.customHex {
+        let url: URL
+        switch style.fill(for: appearance) {
+        case .solid(let hex):
             guard let color = color(hex: hex) else { throw ImageRenderingError.invalidColor(hex) }
             context.setFillColor(color.cgColor)
             context.fill(CGRect(origin: .zero, size: size))
             return
-        }
-        let url: URL
-        if style.source == .image {
-            guard let path = style.imagePath(for: appearance) else { throw ImageRenderingError.missingBackgroundImage }
+        case .image(let path):
+            guard let path else { throw ImageRenderingError.missingBackgroundImage }
             url = URL(fileURLWithPath: path)
-        } else {
-            url = style.preset.imageURL
+        case .preset(let preset):
+            url = preset.imageURL
         }
         // Gallery, preview, and export use the same asset and centered aspect fill.
         let image = try backgroundImage(url: url, size: size, in: context)
@@ -293,9 +281,77 @@ public enum ImageRenderer {
         return try BackgroundImages.image(url: url, targetSize: target)
     }
 
-    private static func shadowImage(_ image: CGImage, crop: CGRect, radius: CGFloat, scale: CGFloat) throws -> CGImage {
+    private static func drawShadow(_ shadow: Shadow, of image: CGImage, layout: Layout, outline: CGPath,
+                                   radius: CGFloat, in context: CGContext) throws {
+        let bounds = CGRect(origin: .zero, size: layout.size)
+        let frame = layout.content
+        let transform = context.ctm
+        let scale = hypot(transform.a, transform.b)
+        let border = ceil(frame.minX + radius)
+        guard border > 0 else { return }
+
+        // The shadow is only visible outside the rounded frame. Give each disjoint
+        // output strip enough extra source pixels for the blur and its offset.
+        let overlap = 2 * shadow.blur + abs(shadow.offset)
+        let native = transform.a == 1 && transform.d == -1 && transform.b == 0 && transform.c == 0
+            && transform.tx.rounded() == transform.tx && transform.ty.rounded() == transform.ty
+        var clips = [bounds]
+        if native && min(bounds.width, bounds.height) > 2 * (border + overlap) {
+            var remaining = bounds
+            clips = [CGRectEdge.minYEdge, .maxYEdge, .minXEdge, .maxXEdge].map { edge in
+                let (strip, rest) = remaining.divided(atDistance: border, from: edge)
+                remaining = rest
+                return strip
+            }
+        }
+        let shape = clips.count == 1 ? outline : shadowPath(outline, in: frame)
+        for clip in clips where context.boundingBoxOfClipPath.intersects(clip) {
+            let area = frame.intersection(clip.insetBy(dx: -overlap, dy: -overlap))
+            let crop = area.offsetBy(dx: layout.crop.minX - frame.minX, dy: layout.crop.minY - frame.minY)
+            let caster = try shadowImage(image, crop: crop, area: area, outline: radius > 0 ? shape : nil, scale: scale)
+            context.saveGState()
+            context.clip(to: clip)
+            // Keep the source's own transparency and native shadow inside its canvas.
+            context.addRect(bounds)
+            context.addPath(outline)
+            context.clip(using: .evenOdd)
+            context.setShadow(
+                offset: CGSize(width: transform.c * shadow.offset, height: transform.d * shadow.offset),
+                blur: shadow.blur * scale,
+                color: NSColor.black.withAlphaComponent(shadow.opacity).cgColor
+            )
+            drawSource(caster, in: context, rect: area)
+            context.restoreGState()
+        }
+    }
+
+    // Quartz rasterizes in single-precision device coordinates. Round the control
+    // points once in the full bitmap's coordinates before moving them to each strip.
+    private static func shadowPath(_ outline: CGPath, in frame: CGRect) -> CGPath {
+        let path = CGMutablePath()
+        outline.applyWithBlock { element in
+            let part = element.pointee
+            func point(_ index: Int) -> CGPoint {
+                let p = part.points[index]
+                return CGPoint(x: frame.minX + CGFloat(Float(p.x - frame.minX)),
+                               y: frame.maxY - CGFloat(Float(frame.maxY - p.y)))
+            }
+            switch part.type {
+            case .moveToPoint: path.move(to: point(0))
+            case .addLineToPoint: path.addLine(to: point(0))
+            case .addQuadCurveToPoint: path.addQuadCurve(to: point(1), control: point(0))
+            case .addCurveToPoint: path.addCurve(to: point(2), control1: point(0), control2: point(1))
+            case .closeSubpath: path.closeSubpath()
+            @unknown default: preconditionFailure("Unexpected rounded rectangle element")
+            }
+        }
+        return path
+    }
+
+    private static func shadowImage(_ image: CGImage, crop: CGRect, area: CGRect,
+                                    outline: CGPath?, scale: CGFloat) throws -> CGImage {
         guard let cropped = image.cropping(to: crop) else { throw ImageRenderingError.invalidCrop }
-        guard radius > 0 else { return cropped }
+        guard let outline else { return cropped }
         // Rasterize only the rounded caster, at preview resolution when zoomed out.
         // Its alpha must match the visible crop rather than an opaque bounding box.
         let width = max(1, Int(ceil(crop.width * min(1, scale))))
@@ -308,10 +364,10 @@ public enum ImageRenderer {
         }
         context.translateBy(x: 0, y: CGFloat(height))
         context.scaleBy(x: CGFloat(width) / crop.width, y: -CGFloat(height) / crop.height)
-        let rect = CGRect(origin: .zero, size: crop.size)
-        context.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
+        context.translateBy(x: -area.minX, y: -area.minY)
+        context.addPath(outline)
         context.clip()
-        drawSource(cropped, in: context)
+        drawSource(cropped, in: context, rect: area)
         guard let result = context.makeImage() else { throw ImageRenderingError.allocationFailed }
         return result
     }
@@ -368,50 +424,25 @@ public enum ImageRenderer {
             // Expand to whole pixels and disable edge blending so no source pixel leaks through.
             context.setShouldAntialias(false)
             context.fill(item.rect.integral)
-        case .rectangle:
-            context.stroke(item.rect)
-        case .ellipse:
-            context.strokeEllipse(in: item.rect)
-        case .triangle:
-            let rect = item.rect
-            // Image coordinates run downward, so the apex stays at minY in every drag direction.
-            context.move(to: CGPoint(x: rect.midX, y: rect.minY))
-            context.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
-            context.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
-            context.closePath()
-            context.strokePath()
-        case .arrow, .line:
-            let dx = item.end.x - item.start.x
-            let dy = item.end.y - item.start.y
-            let length = hypot(dx, dy)
-            guard length > 0 else { return }
-            context.move(to: item.start)
-            context.addLine(to: item.end)
-            context.strokePath()
-            guard item.kind == .arrow else { return }
-            let head = min(max(CGFloat(item.lineWidth) * 3.5, 12), length * 0.6)
-            let angle = atan2(dy, dx)
-            for delta in [-CGFloat.pi / 6, CGFloat.pi / 6] {
-                context.move(to: item.end)
-                context.addLine(to: CGPoint(
-                    x: item.end.x - cos(angle + delta) * head,
-                    y: item.end.y - sin(angle + delta) * head
-                ))
-            }
+        case .rectangle, .ellipse, .triangle, .arrow, .line:
+            context.addPath(item.shapePath)
             context.strokePath()
         case .text:
             drawText(item.text, rect: item.rect, attributes: try annotationTextAttributes(colorHex: item.colorHex, fontSize: item.fontSize), in: context)
         case .number:
-            let diameter = max(28, max(item.rect.width, item.rect.height))
-            let circle = CGRect(origin: item.rect.origin, size: CGSize(width: diameter, height: diameter))
+            let circle = item.numberBounds
+            let diameter = circle.width
+            guard diameter > 0 else { return }
             context.fillEllipse(in: circle)
             let paragraph = NSMutableParagraphStyle()
             paragraph.alignment = .center
-            let font = annotationFont(size: min(item.fontSize, Double(diameter * 0.6)))
-            let attributes: [NSAttributedString.Key: Any] = [
-                .font: font, .foregroundColor: NSColor.white, .paragraphStyle: paragraph
-            ]
             let label = String(item.number)
+            let size = min(item.fontSize, diameter * 0.6)
+            let width = (label as NSString).size(withAttributes: [.font: annotationFont(size: size)]).width
+            let font = annotationFont(size: size * min(1, diameter * 0.76 / max(1, width)))
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: font, .foregroundColor: color.contrastingText, .paragraphStyle: paragraph
+            ]
             let height = ceil((label as NSString).size(withAttributes: attributes).height)
             let textRect = CGRect(x: circle.minX, y: circle.midY - height / 2, width: diameter, height: height)
             drawText(label, rect: textRect, attributes: attributes, in: context)
@@ -427,6 +458,19 @@ public enum ImageRenderer {
         (text as NSString).draw(with: rect, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attributes)
         NSGraphicsContext.restoreGraphicsState()
     }
+}
+
+package extension NSColor {
+    var relativeLuminance: CGFloat {
+        let rgb = usingColorSpace(.sRGB)!
+        func linear(_ value: CGFloat) -> CGFloat {
+            value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(rgb.redComponent) + 0.7152 * linear(rgb.greenComponent) + 0.0722 * linear(rgb.blueComponent)
+    }
+
+    // The two contrast ratios intersect at sqrt(0.05 × 1.05) − 0.05.
+    var contrastingText: NSColor { relativeLuminance > 0.179 ? .black : .white }
 }
 
 private extension CGRect {

@@ -63,20 +63,22 @@ struct ThemedSegments<Value: Hashable, Content: View>: View {
         var focused: Bool
         var palette: ThemePalette
         @Environment(\.isEnabled) private var isEnabled
+        @State private var hovered = false
 
         func makeBody(configuration: Configuration) -> some View {
             configuration.label
-                .font(.system(size: 12, weight: selected ? .medium : .regular))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Color(nsColor: selected ? palette.accentText : palette.text))
                 .background {
                     RoundedRectangle(cornerRadius: 4)
-                        .fill(selected ? Color(nsColor: palette.selection) : .clear)
+                        .fill(selected ? Color(nsColor: palette.selection) : hovered && isEnabled ? Color(nsColor: palette.elevated) : .clear)
                 }
                 .overlay {
                     RoundedRectangle(cornerRadius: 4)
                         .strokeBorder(Color(nsColor: palette.accent).opacity(focused ? 1 : selected ? 0.7 : 0), lineWidth: focused ? 1.5 : 1)
                 }
                 .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.7 : 1)
+                .onHover { hovered = $0 }
         }
     }
 }
@@ -85,6 +87,8 @@ struct ThemedToggleStyle: ToggleStyle {
     var compact = false
     @ObservedObject private var preferences = Preferences.shared
     @Environment(\.isEnabled) private var isEnabled
+    @FocusState private var focused: Bool
+    @State private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
         let width: CGFloat = compact ? 27 : 31
@@ -93,7 +97,8 @@ struct ThemedToggleStyle: ToggleStyle {
         return Button { configuration.isOn.toggle() } label: {
             Capsule().fill(Color(nsColor: configuration.isOn ? palette.accent : palette.elevated))
                 .overlay {
-                    Capsule().strokeBorder(Color(nsColor: palette.separator), lineWidth: 1)
+                    Capsule().strokeBorder(Color(nsColor: focused || (isEnabled && hovered) ? palette.accentText : palette.separator),
+                                           lineWidth: focused ? 1.5 : 1)
                 }
                 .overlay(alignment: configuration.isOn ? .trailing : .leading) {
                     Circle().fill(Color(nsColor: configuration.isOn ? palette.onAccent : palette.secondary))
@@ -104,6 +109,8 @@ struct ThemedToggleStyle: ToggleStyle {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focused($focused)
+        .onHover { hovered = $0 }
         .opacity(isEnabled ? 1 : 0.4)
         .accessibilityRepresentation {
             Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
@@ -113,21 +120,27 @@ struct ThemedToggleStyle: ToggleStyle {
 
 struct ThemedActionStyle: ButtonStyle {
     var prominent = false
+    var destructive = false
     @ObservedObject private var preferences = Preferences.shared
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isFocused) private var isFocused
+    @State private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
         let palette = preferences.palette
         return configuration.label
             .font(.system(size: 12, weight: .medium))
             .padding(.horizontal, 11).frame(minHeight: 26)
-            .foregroundStyle(Color(nsColor: prominent ? palette.onAccent : palette.text))
+            .foregroundStyle(Color(nsColor: prominent ? palette.onAccent : destructive ? palette.error : palette.text))
             .background(Color(nsColor: prominent ? palette.accent : palette.elevated), in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
             .overlay {
                 RoundedRectangle(cornerRadius: 5)
-                    .strokeBorder(Color(nsColor: palette.separator).opacity(prominent ? 0 : 1), lineWidth: 1)
+                    .strokeBorder(Color(nsColor: isFocused || (isEnabled && hovered) ? palette.accentText : palette.separator)
+                        .opacity(prominent && !isFocused && !hovered ? 0 : 1), lineWidth: isFocused ? 1.5 : 1)
             }
             .opacity(!isEnabled ? 0.4 : configuration.isPressed ? 0.7 : 1)
+            .onHover { hovered = $0 }
     }
 }
 
@@ -189,7 +202,24 @@ final class ThemeSliderControl: NSSlider {
         guard isEnabled else { return }
         onEditingChanged?(true)
         defer { onEditingChanged?(false) }
+        if event.modifierFlags.intersection([.command, .control]).isEmpty, (123...126).contains(event.keyCode) {
+            let step: Double = event.modifierFlags.contains(.shift) ? 10 : 1
+            let decreases = event.keyCode == 123 || event.keyCode == 125
+            let next = min(maxValue, max(minValue, doubleValue + (decreases ? -step : step)))
+            guard next != doubleValue else { return }
+            doubleValue = next
+            sendAction(action, to: target)
+            return
+        }
         super.keyDown(with: event)
+    }
+    override func becomeFirstResponder() -> Bool {
+        defer { needsDisplay = true }
+        return super.becomeFirstResponder()
+    }
+    override func resignFirstResponder() -> Bool {
+        defer { needsDisplay = true }
+        return super.resignFirstResponder()
     }
 }
 
@@ -221,5 +251,9 @@ final class ThemeSliderCell: NSSliderCell {
         let knob = NSRect(x: knobRect.midX - 5, y: knobRect.midY - 5, width: 10, height: 10)
         palette.accentText.withAlphaComponent(isEnabled ? 1 : 0.4).setFill()
         NSBezierPath(ovalIn: knob).fill()
+        if let view = controlView, view.window?.firstResponder === view {
+            palette.accentText.setStroke()
+            NSBezierPath(ovalIn: knob.insetBy(dx: -2, dy: -2)).stroke()
+        }
     }
 }
